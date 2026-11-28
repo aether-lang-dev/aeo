@@ -342,4 +342,12 @@
 # in this run; the released 0.946.0 fails the same two the same way, 7 each). The one
 # other failure, spec_run_report, was a test bug (GNU `stat -c` on FreeBSD) and is fixed
 # here to try `stat -c` then `stat -f %Lp`.
-0.949.0
+# Raised to 0.950.0 (2026-11-28): a tracking-only bump, no new primitive needed and
+# no source change. 0.950.0 changes only the FreeBSD release, which now links FreeBSD
+# base's OpenSSL and zlib (every earlier FreeBSD release shipped std.zlib as its stub
+# and no OpenSSL); the Linux, macOS and Windows builds are as 0.949.0. Verified on
+# ghostbsd (FreeBSD 15.1, the released 0.950.0): all seven bin/ entry points build,
+# test/security-posture.sh, strict-mode.sh and compose-lint.sh pass, and
+# `sh test/run-spec.sh` fails only the same two live bhyve guest specs as on 0.949.0
+# and 0.946.0 (spec_capsicum_bhyvevm_selfreport, spec_containment_linux_vm).
+0.950.0
