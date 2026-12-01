@@ -357,4 +357,11 @@
 # strict-mode.sh and compose-lint.sh pass, and `sh test/run-spec.sh` fails only the same
 # two live bhyve guest specs as on 0.950.0, 0.949.0 and 0.946.0
 # (spec_capsicum_bhyvevm_selfreport, spec_containment_linux_vm).
-0.951.0
+# Raised to 0.958.0 (2026-12-01): a tracking-only bump, no new primitive needed and
+# no source change. 0.958.0 only makes a typed declaration of a module-level slice
+# var's name inside a function store into the global; aeo's sources compile unchanged.
+# Verified on ghostbsd (FreeBSD 15.1, the released 0.958.0): all seven bin/ entry points
+# build, test/security-posture.sh, strict-mode.sh and compose-lint.sh pass, and
+# `sh test/run-spec.sh` fails only the same two live bhyve guest specs as on 0.951.0,
+# 0.950.0, 0.949.0 and 0.946.0 (spec_capsicum_bhyvevm_selfreport, spec_containment_linux_vm).
+0.958.0
