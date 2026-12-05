@@ -25,7 +25,7 @@ import std.os (run_capture, getenv)
 import std.list
 import std.fs
 import std.cryptography
-import std.string (string_length, string_index_of, string_index_of_from, string_substring, string_contains, string_char_at, string_from_char)
+import std.string (bytes, string_length, string_index_of, string_index_of_from, string_substring, string_contains, string_char_at, string_from_char)
 
 exports ( record, verify, reports, path, line_for, _sha, _chomp, _jq )
 
@@ -135,7 +135,10 @@ reports(p: string) -> (int, int, string) {
                     if fs.exists(file) == 0 {
                         gone = gone + 1
                     } else {
-                        got, herr = cryptography.sha256_file(file)
+                        // read, then hash: cryptography.sha256_file left in Aether 0.967.0
+                        data, _n, herr = fs.read_binary(file)
+                        got = ""
+                        if herr == "" { got, herr = cryptography.sha256_hex(bytes(data)) }
                         same = 0
                         if herr == "" {
                             same = _eq(want, got)

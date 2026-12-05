@@ -73,7 +73,10 @@ fn _file_matches(path: string, want: string) -> int {
     if fs.exists(path) == 0 {
         return 0
     }
-    got, err = cryptography.sha256_file(path)
+    // read, then hash: cryptography.sha256_file left in Aether 0.967.0
+    data, _n, err = fs.read_binary(path)
+    got = ""
+    if err == "" { got, err = cryptography.sha256_hex(bytes(data)) }
     if err != "" {
         return 0
     }

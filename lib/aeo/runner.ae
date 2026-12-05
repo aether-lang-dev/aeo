@@ -20,7 +20,7 @@
 import std.config
 import std.fs
 import std.cryptography
-import std.string (string_length, string_substring, string_index_of, string_char_at, string_from_char, string_starts_with, string_equals)
+import std.string (bytes, string_length, string_substring, string_index_of, string_char_at, string_from_char, string_starts_with, string_equals)
 import std.list
 import driver_linux
 import driver_lxc
@@ -846,7 +846,10 @@ _syscall_gate(nm: string, k: string) -> string {
 // sha256 of a file as hex, or "unreadable" — for audit entries, where an
 // empty field would read as "no hash was expected".
 _file_sha(path: string) -> string {
-    h, herr = cryptography.sha256_file(path)
+    // read, then hash: cryptography.sha256_file left in Aether 0.967.0
+    data, _n, herr = fs.read_binary(path)
+    h = ""
+    if herr == "" { h, herr = cryptography.sha256_hex(bytes(data)) }
     if herr != "" {
         return "unreadable"
     }
