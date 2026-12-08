@@ -76,7 +76,8 @@ main() {
     return spec.run_summary(fw)
 }
 
-// aeo's home (where test/ scripts live) — AEO_HOME, else $HOME-relative, so a
+// aeo's home (where test/ scripts live) — AEO_HOME (test/run-spec.sh sets it to
+// the tree under test), else $HOME-relative for a spec binary run by hand, so a
 // colleague's checkout works without editing source. Mirrors driver_vm's
 // _aeo_home(). (This helper was CALLED but never DEFINED: the spec had not
 // compiled since it was written — it is gated on a live Linux bhyve guest, so

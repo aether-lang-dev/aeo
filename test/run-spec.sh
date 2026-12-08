@@ -26,6 +26,10 @@
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Specs that call test/ helpers find them through AEO_HOME (spec_containment_linux_vm
+# fell back to ~/aeo, a stale checkout on ghostbsd, and failed 7 with a good guest).
+# This tree is the one under test, so it is the default.
+export AEO_HOME="${AEO_HOME:-$ROOT}"
 
 # --- Toolchain floor (AETHER_PIN) ------------------------------------------
 # WARN, don't fail: a too-old `ae` shows up as a wall of E0300/E0301 errors in
