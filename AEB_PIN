@@ -110,4 +110,12 @@
 # tags fail the same way. v0.347 is the latest tag; a private install of it on
 # 0.931.0 (Ubuntu 22.04 x86_64) builds and runs. aeo itself still uses no aeb
 # flag or layout (run-spec.sh uses ae directly).
-0.347.0
+# v0.352 (2026-12-08): a tracking bump, no new primitive needed and no build-file
+
+# change. v0.352 skips up-to-date c, cpp, zig, dart and moonbit steps and works out
+
+# regen caps over a module's whole import closure; its floor is still Aether
+
+# 0.967.0. Verified: the build compiles (see the commit).
+
+0.352.0
