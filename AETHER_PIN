@@ -366,4 +366,5 @@
 # 0.950.0, 0.949.0 and 0.946.0 (spec_capsicum_bhyvevm_selfreport, spec_containment_linux_vm).
 #
 # Raised to 0.984.0 (2026-12-12): a tracking-only bump, no new primitive needed.
-0.984.0
+# Raised to 0.985.0 (2026-12-13): a tracking-only bump, no new primitive needed.
+0.985.0
