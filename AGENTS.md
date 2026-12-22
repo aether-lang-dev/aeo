@@ -41,8 +41,8 @@ Aether around the declarations; no YAML, ever.
 ## Status (honest, ae 0.645.0)
 
 Working, with a **live-proven containment story** AND a **live-proven resident-agent
-story** (see the aeo-agent note below). Of six containment axes, **five are
-live-proven on real hardware and the sixth (pf) is in doubt, see its row** (a rootless Fedora-atomic "Bazzite" box for Linux, a
+story** (see the aeo-agent note below). Of six containment axes, **all six are
+live-proven on real hardware, the pf one for bhyve guests only (see its row)** (a rootless Fedora-atomic "Bazzite" box for Linux, a
 GhostBSD box for FreeBSD, plus macOS via Docker Desktop):
 
 | Axis | State |
@@ -52,7 +52,7 @@ GhostBSD box for FreeBSD, plus macOS via Docker Desktop):
 | Audit trail (tamper-evident hash chain) | ✅ live — an edited log is caught by `aeo audit` |
 | FreeBSD jail boundary | ✅ live on GhostBSD |
 | rctl resource caps | ✅ live on GhostBSD |
-| pf inter-VM network delivery | ⚠️ **IN DOUBT since 2026-12-22.** A run on FreeBSD 15.1 found the GENERATED rules did not whitelist (the catch-all `block` came after the passes; pf is last-match, so it overrode them), and that `deny_egress()` on a bhyve guest does NOT stop it reaching the internet (the rule blocks `out from $vm`; a guest's packets arrive `in` on the bridge and leave NATed). Rule order was fixed and re-run (the TCP whitelist works; a third guest is blocked on TCP). The guest rules were then REWRITTEN to block `in … from $guest`, every protocol, with a pass only for a flow both ends allow (`compose._pf_guest_rules`, spec_pf_guest): written from the measured packet paths, NOT YET RUN. Until it is, internet egress and UDP/ICMP count as OPEN. Guest-to-guest blocking was seen to work. How the earlier proof passed is not known. Earlier claim: live on FreeBSD 14.3 — deny-default + whitelist bites (whitelisted flow completes, non-whitelisted blocked). The old "red axis / if_bridge bug" was a MIS-ATTRIBUTION: GhostBSD's default-enabled `ipfw` was dropping the bridged packet, not pf. Fix = keep ipfw off the guest bridge path (`docs/research/bhyve-networking-journey.md`). |
+| pf inter-VM network delivery | ✅ live for **bhyve guests** on FreeBSD 15.1 (GhostBSD), 2026-12-22, aeo 69e1a35, with aeo's GENERATED rules: the whitelisted flow completes; a third guest is blocked on TCP, UDP and ICMP; a `deny_egress` guest cannot reach the internet or its resolver; the host's path to the agent and ssh survives; the main ruleset is left as found. Getting there took three fixes the same day (rule order; `out … from` never matched a guest; tcp-only). ⚠️ **Jails keep the older rules, tcp only, not re-measured.** A policed guest can fetch NOTHING (no image pull, apt or DNS): the policy loads before the guest first boots. pf reads `aeo/*` anchors in NAME order, never rely on load order. The old "if_bridge bug" was GhostBSD's default `ipfw` dropping bridged packets (`docs/research/bhyve-networking-journey.md`). |
 
 Drivers all exist and the Linux ones (`containers`/`lxc`/`kvm`) are live-proven
 end-to-end via `aeo up` on Bazzite. The front-door, the actor runtime, the compose

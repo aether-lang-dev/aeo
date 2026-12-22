@@ -1070,6 +1070,26 @@ engine fetches, or baking into the guest image.
           pfil_local_phys=0). Another sysctl setting moves where pf sees
           packets; aeo does not check them.
         - the host can still reach every port of a guest.
+        RUN ON GhostBSD (69e1a35; REPLY, pushed 65383b5): every step
+        passed and no rule was wrong. See AGENTS.md's status row. What it
+        showed that is now the NEXT WORK:
+        - THE POLICY LOADS BEFORE THE GUEST FIRST BOOTS (_preload_netpolicy
+          in driver_up, ahead of bhyve_up). So a policed guest can never
+          fetch anything: cloud-init cannot apt-install podman, the agent
+          cannot pull an image(), a dockerfile() cannot pull its FROM, and
+          there is no DNS. The run only worked because the guests were
+          prepared before any policy loaded. The example's comments speak
+          of an unconstrained first boot, but suspend() is only a marker.
+          Ways out, Paul's call: (a) golden images that already hold the
+          container images; (b) PUSH AN IMAGE: deliver a saved tar and have
+          the agent `podman load` it (deliver() moves files, nothing loads
+          one); (c) a real provisioning phase before the policy goes on.
+          (b) is the push-not-pull position carried through.
+        - `aeo status` says `applied=capsicum fd grants` for grant_fd(),
+          and nothing applying them to the bhyve process was found. That
+          may overclaim. UNCHECKED.
+        - aeo leaves /etc/pf.anchors/aeo-<vm> files after down.
+        - the policy text does not say the host can reach every port.
         - OPEN: workloads live in the agent's systemd cgroup, so restarting
           the agent kills them (the unit wants KillMode=process).
         - C1 placement, M6-ae's advice, NOT written: golden image holds
