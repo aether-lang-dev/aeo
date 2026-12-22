@@ -679,8 +679,12 @@ engine fetches, or baking into the guest image.
       (~5.8 MB/s, neither side CPU bound: ~90 ms idle per chunk), agent peak
       RSS 29.8 MB. bwrap local route on cachyos: reads, cannot write or
       create, `aeo down` removes it.
-      Found there, and FIXED the same day on the Chromebook (ae 0.986.0;
-      NOT yet re-run on the boxes that showed them):
+      Found there, and FIXED the same day on the Chromebook (ae 0.986.0);
+      RE-RUN on the boxes that showed them at 653aeb2, and they hold:
+      deliver-live all pass on the Mac (28, A6/B SKIP) and ghostbsd (28,
+      A6/B SKIP), cachyos 49 + A6 SKIP with the libssl.so.4 loader message;
+      spec_audit 10 on the Mac and ghostbsd; spec_deliver as root in the
+      arm64 container 18 + 1 skipped:
       - the AUDIT CHAIN FAILED OPEN without `sha256sum` on PATH (it is in
         /sbin on macOS and FreeBSD): `lib/audit` `_sha` returned "", every
         entry was written `prev=GENESIS hash=`, and a one-entry trail

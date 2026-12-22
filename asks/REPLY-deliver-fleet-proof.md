@@ -201,3 +201,22 @@ ae-x64 needs a template download, and kvm needs the image from item 2.
 
 - SELinux: none of these boxes runs it (Ubuntu, CachyOS, FreeBSD, macOS), so the missing `:Z` was not
   exercised.
+
+## Re-run after 653aeb2
+
+Same boxes, same `ae` per box as above. There were no old audit trails of mine
+left to delete: each earlier run's `$WORK` was removed by the test, and the
+repro directory was deleted with it.
+
+| Box | Run | Result |
+|---|---|---|
+| Mac | deliver-live | **28 / 0 / 2**: all passed, A4 now passes; A6 and B SKIP (image absent) |
+| Mac | spec_audit | 10 passing |
+| ghostbsd | deliver-live | **28 / 0 / 2**: all passed, A4 now passes; A6 and B SKIP (image absent) |
+| ghostbsd | spec_audit | 10 passing |
+| cachyos | deliver-live | **49 / 0 / 1**: all passed; A6 SKIP: `the host-built agent cannot run inside docker.io/library/debian:stable-slim (/aeo-agent: error while loading shared libraries: libssl.so.4: ...)`; Part B all pass |
+| aether-linux (arm64, as root) | spec_deliver | 18 passing, 1 skipped (`the placed file cannot be opened for writing`, skipped: running as root) |
+
+All three fixes hold on the boxes that showed the faults. Still open, as
+TODO.md says: the agent's child bring-up reports `run-ok` when the child
+dies at once.
