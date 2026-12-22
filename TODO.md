@@ -1098,7 +1098,8 @@ engine fetches, or baking into the guest image.
         - The runner waited the whole window after the agent had said
           failed:* (run 2a: 2 s vs about 2 min). FIXED: the level poller
           asks the agent each tick and stops with the reason; the outcome
-          is now "failed", not "timeout". NOT RUN (needs a guest).
+          is now "failed", not "timeout". PROVEN on GhostBSD at 4dd921b
+          (M6-ae, 314acf3): failure reported 1.1 s after the delegate.
         - PROVEN on GhostBSD at f1a0759 (M6-ae, a5b1ff3): all three ways
           in. Provisioning phase: deferred then loaded, checks pass under
           the policy, a failed bring-up never loads it, strict()+suspend()

@@ -89,5 +89,5 @@ guests running podman 3.4.4: all three, each under the generated pf policy.
 - **Push:** archives of 129 MiB and 54 MiB went down at about 11 MiB/s, were
   loaded and removed, and the service answered with no pull.
 
-Not yet run: the runner stopping as soon as the agent reports a failure (in
-that run it waited out the window, about two minutes; fixed since).
+At 4dd921b the absent-image failure is reported about one second after the
+node is handed to the agent (it used to wait out the window).
