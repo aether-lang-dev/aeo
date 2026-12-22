@@ -1265,3 +1265,192 @@ Cleanup:
 
 The run's logs, rule files and test output are in
 `~/Mini3/claude-scratch/aeo-bhyve-deliver/pf/`.
+
+## Software into a policed guest (f1a0759)
+
+ghostbsd, 2026-12-22, aeo `f1a0759`. The guest agent was rebuilt there on
+ae-x64 and baked in by hand (C1). Three jammy guests:
+- `dlv_db_vm` (.231) and `dlv_python_vm` (.232) got podman and the agent
+  only;
+- python_vm also got the prebuilt `localhost/aeo-examples/silly-add` image,
+  built from `examples/silly_addition_app/` (which pulled python:3-alpine).
+  Nothing can pull that local tag, so it has to be in the guest for run 1;
+- `dlv_probe_vm` (.233) is a third guest with no policy.
+
+The bridge sysctls are unchanged: `pfil_member=1`, `pfil_bridge=0`,
+`pfil_local_phys=0`.
+
+Safeguards were as in the pf run:
+- BE `aeo-software-pre` first;
+- before every `aeo up` that could load a policy, a nohup'd timer to flush
+  only my anchors (480, 900, 900, 600 and 900 s);
+- after each up, the guests' agents were checked and a fresh ssh from the
+  Mac reached ghostbsd itself, and only then was the timer disarmed. It
+  never fired.
+
+The main ruleset, the NAT rules, the `aeo` anchor list and
+`/etc/pf.anchors` were baselined, and all of them matched the baseline
+after every down and at the end. Nothing was downloaded to the host. The
+image archives were made inside the guests (see run 3).
+
+### Run 1: the provisioning phase (the example as committed)
+
+`aeo up` (rc 0, 66 s including the build):
+```
+aeo: [dlv_db_vm] network policy DEFERRED — a provisioning phase is declared (suspend()): this node is UNFILTERED until the whole tree is up
+aeo: [dlv_python_vm] network policy DEFERRED — a provisioning phase is declared (suspend()): this node is UNFILTERED until the whole tree is up
+aeo: [dlv_db_vm] up
+aeo: [dlv_python_vm] up
+aeo: [db] up
+aeo: [app] up
+aeo: [dlv_db_vm] pf deny-default policy loaded: the provisioning phase is over (anchor aeo/dlv_db_vm)
+aeo: [dlv_python_vm] pf deny-default policy loaded: the provisioning phase is over (anchor aeo/dlv_python_vm)
+```
+- The agent pulled `docker.io/library/redis:alpine` in db_vm during the
+  phase: podman journal `image pull docker.io/library/redis:alpine` at
+  20:47:35.
+- Host audit: `netpolicy-deferred` for both VMs (entries 1 and 2), then
+  `netpolicy-loaded aeo/dlv_db_vm` and `aeo/dlv_python_vm` (entries 6 and
+  7).
+- Under the loaded policy, all checks pass:
+  - `/add/2/3` gives 5, `/add/40/2` gives 42;
+  - the probe is blocked from db on TCP 6379 and ICMP;
+  - both guests are blocked from 1.1.1.1 on TCP 443, UDP 53 and ICMP, and
+    from their resolver;
+  - python's 8080 answers the host (200) and is blocked from db;
+  - ICMP between db and python is blocked both ways.
+- **A failed bring-up never loads the policy: PASS.** I ran a scratch copy
+  with app's image changed to `localhost/aeo-examples/not-there:latest`.
+  It printed `DEFERRED` for both VMs, then:
+  ```
+  aeo: [app] NOT UP at level timeout — the guest's agent reports it FAILED: its container would not start
+  aeo: bring-up failed — tearing down partial tree
+  ```
+  Both anchors do not exist, the anchor list matches the baseline, and the
+  audit has the two `netpolicy-deferred` entries and no `netpolicy-loaded`.
+  The teardown halted both VMs, and `down ok`.
+- **strict() + suspend() is refused before anything starts: PASS.**
+  ```
+  aeo: [dlv_db_vm] REFUSED — suspend() declares a provisioning phase (the node runs unfiltered until the tree is up), and its system is strict(), which never runs a node unfiltered. Remove one
+  aeo: [dlv_python_vm] REFUSED — …
+  aeo: nothing was started
+  ```
+  No VM started.
+
+### Run 2: golden, no pull (scratch copy, `suspend(db_vm)` removed)
+
+db_vm is now policed before its first boot (`pf deny-default policy loaded
+BEFORE start`). python_vm keeps its phase.
+
+- **(a) redis:alpine NOT in the guest: PASS.** I removed it with `podman
+  rmi` in an unpoliced boot first. Polling the agent's `status`:
+  ```
+  20:56:17 report <tok> db pending
+  20:56:19 report <tok> db failed:image-absent
+  ```
+  The agent knew in 2 s. The runner reported it only at the level window,
+  at 20:58:19:
+  ```
+  aeo: [db] NOT UP at level timeout — the guest's agent reports it FAILED: its image is not in the guest and the guest may not pull (it is behind a network policy from its first boot). Put the image in the guest's golden image, push it with push_image(), or declare a provisioning phase with suspend()
+  ```
+  The tree was then torn down. Worth changing: the engine could stop
+  polling a node whose agent says `failed:*`, rather than wait out the
+  window (here about 2 minutes).
+- **(b) redis:alpine in root's store on the disk: PASS.** I put it there
+  with `podman load` of the archive from run 3's prep, in an unpoliced
+  boot, so no registry was involved. `up ok` in 30 s, `/add/2/3` gives 5.
+  - The guest audit's workload has `pull=never`.
+  - podman's journal shows one `image pull docker.io/library/redis:alpine`
+    event at `m=+0.08s`. podman 3.4 logs that event when `run
+    --pull=never` resolves a local image. No traffic could have left: db
+    was policed from its first boot, and its own `block drop in from .231`
+    had counted 18 packets (its resolver and NTP).
+
+### Run 3: push (scratch copy, no suspend() at all, push_image on db and app)
+
+**Archives.** They were made INSIDE the guests in an unpoliced prep boot,
+copied from the guest to the lab dir over the bridge, and then both guests'
+podman stores were emptied (`podman rmi -a`: zero images):
+- `podman save -o /tmp/redis.tar docker.io/library/redis:alpine` in
+  db_vm;
+- `podman save -o /tmp/silly-add.tar localhost/aeo-examples/silly-add:latest`
+  in python_vm.
+
+| archive | bytes | MiB | sha256 |
+|---|---|---|---|
+| redis.tar | 135 603 712 | 129.3 | `e7f5eb38…ce3406` |
+| silly-add.tar | 56 307 200 | 53.7 | `df9257dd…b1dc3` |
+
+**What ran.** Both VMs were policed BEFORE start. `up ok` came in 83 s wall
+(56.6 s in the run report, after the build). The report:
+```
+dlv_db_vm      bhyve         started        call 3.4s  done 26.7s
+db             container     started        call 11.7s  done 16.7s
+dlv_python_vm  bhyve         started        call 3.5s  done 25.6s
+app            container     started        call 4.8s  done 13.1s
+```
+`call` covers the archive push, the declaration and the delegate. So 129
+MiB went in 11.7 s and 54 MiB in 4.8 s, about 11 MiB/s over the local
+bridge in 1 MiB chunks, one curl each (cachyos to ae-x64 across the LAN
+was 5.8 MB/s).
+
+**Checks:**
+- The archives travelled as `aeo-image-0.tar` over the delivery channel.
+  Guest audit (db):
+  `deliver name=aeo-image-0.tar bytes=135603712 sha256=e7f5eb38…`, then
+  `workload … loads=1 pull=never`, then `image-load name=aeo-image-0.tar
+  (archive removed after the load)`. app has the same with `bytes=56307200
+  sha256=df9257dd…`. podman's journal: `image loadfromarchive
+  /root/.aeo/delivered/<node>/aeo-image-0.tar`.
+- The archive is gone:
+  - db's `/root/.aeo/delivered/db` is empty, and `/aeo/delivered` in
+    `aeo-db` is empty;
+  - app's dir holds only `app.py`, and the container sees only `app.py`.
+- The images are present: `docker.io/library/redis:alpine` in db and
+  `localhost/aeo-examples/silly-add:latest` in python (its python:3-alpine
+  layers came inside the archive; there is no separate base tag).
+- No pull: podman's one `image pull` event per guest is the `--pull=never`
+  resolution noted in run 2(b), and both guests were policed from first
+  boot.
+- `/add/2/3` gives 5, under both policies.
+- Host audit: `image-push archive=…/redis.tar bytes=135603712
+  sha256=e7f5eb38… route=agent`, and the same for silly-add.tar.
+- `down ok`; both anchors gone; the ruleset matches the baseline.
+
+### Capsicum: is bhyve started under the grant_fd() grants?
+
+No. bhyve IS in capability mode with limited fds, but that is bhyve's own
+sandbox, not aeo's grants. For `dlv_db_vm`'s bhyve (pid 20948, parent
+`/bin/sh /usr/local/sbin/vm _run dlv_db_vm`):
+- `procstat -s` FLAGS shows `C` (capability mode). My own shell shows `-`.
+- `procstat -f -C` shows rights limited per fd, by bhyve itself:
+  - `/zroot/vm/dlv_db_vm/disk0.img` and `seed.iso`:
+    `rd,wr,se,fy,fp,fs,ev,io,prd,pwr,re,sd`;
+  - `/dev/tap3`: `rd,wr,ev,re,sd`;
+  - `/dev/nmdm-dlv_db_vm.1A`: `rd,wr,ev,io,re,sd`;
+  - `/dev/vmm/dlv_db_vm`: limited too;
+  - `/dev/vmmctl` and fd 0 keep the full set.
+- The example's `grant_fd("net", "tap2", …)` names tap2, but db's bhyve
+  holds tap3. Nothing in aeo passes grants to vm-bhyve or bhyve: the only
+  readers of `compose.get_constraints` are status/JSON
+  (runner.ae:3144/3379/3523), the Linux podman confine flags (2106), and
+  the uncarried-field refusal (1257).
+- `aeo status`'s `cap-drop … applied=capsicum fd grants` comes from a
+  fixed string (runner.ae:3393, `"…|yes|capsicum fd grants|not probed"`).
+  **It overclaims.** It should say what is true: "bhyve's built-in
+  Capsicum sandbox (capability mode, per-fd rights); grant_fd() is not
+  applied". Or aeo should make it true. vm-bhyve gives no hook for fd
+  rights, so that would mean checking `procstat -s`/`-f -C` against the
+  declared grants after start, and reporting `verified`.
+
+### Cleanup
+
+- removed: the three VMs and their datasets, aeo's two `/etc/pf.anchors`
+  files, and the lab dirs;
+- the timer was disarmed, and BE `aeo-software-pre` was destroyed;
+- the ruleset, NAT rules, anchor list and anchor files match the baseline;
+- aeo-base, aeo-fbsd, tap0, tap1, the NICs, aeonat and ipfw were not
+  touched.
+
+The logs, scratch compositions and run state are in
+`~/Mini3/claude-scratch/aeo-bhyve-deliver/software/keep/`.

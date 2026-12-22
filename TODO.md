@@ -1085,9 +1085,12 @@ engine fetches, or baking into the guest image.
           the agent `podman load` it (deliver() moves files, nothing loads
           one); (c) a real provisioning phase before the policy goes on.
           (b) is the push-not-pull position carried through.
-        - `aeo status` says `applied=capsicum fd grants` for grant_fd(),
-          and nothing applying them to the bhyve process was found. That
-          may overclaim. UNCHECKED.
+        - `aeo status` says `applied=capsicum fd grants` for grant_fd():
+          CHECKED 2026-12-22, it OVERCLAIMS. bhyve is in capability mode
+          with per-fd rights (procstat -s `C`, -f -C), but that is bhyve's
+          own sandbox; aeo passes no grant (the example names tap2, the
+          bhyve held tap3). The status line is a fixed string
+          (runner.ae:3393).
         - aeo leaves /etc/pf.anchors/aeo-<vm> files after down.
         - the policy text does not say the host can reach every port.
         THREE WAYS IN, ALL SUPPORTED (Paul, 2026-12-22: "We should support
@@ -1096,12 +1099,21 @@ engine fetches, or baking into the guest image.
           loads it. Guest: the archive rides the delivery channel, the
           agent loads it (workload `load`), removes it, runs the node.
           PROVEN on the Chromebook: the agent half and the whole local
-          route through the front door (workload-live 9, 11). NOT RUN: the
-          runner sending an archive to a guest's agent (needs a VM).
+          route through the front door (workload-live 9, 11). RUN on
+          GhostBSD bhyve 2026-12-22 (REPLY "Software into a policed
+          guest"): redis.tar (129 MiB) and silly-add.tar (54 MiB), saved
+          inside guests, pushed into policed-from-first-boot guests with
+          empty stores as aeo-image-0.tar in 11.7 s and 4.8 s (~11 MiB/s);
+          guest audit deliver + image-load, archive gone, host audit
+          image-push with sha256 route=agent, /add works, no pull.
         - GOLDEN: nothing to build; a node in a bhyve guest policed from
           its first boot is declared `pull never`, and an absent image
           fails at once with a reason. PROVEN on loopback (workload-live
-          10: `failed:image-absent` in seconds). NOT RUN in a guest. Only
+          10: `failed:image-absent` in seconds). RUN in a bhyve guest
+          2026-12-22: absent -> agent `failed:image-absent` 2 s after
+          pending, but the runner waits out the level window (~2 min)
+          before saying so (OPEN: stop polling on failed:*); present in
+          root's store -> up, pull=never, /add works. Only
           bhyve hosts set it (the only substrate whose guest policy is
           proven to bite). The recipe cold path that would BUILD a golden
           image (bhyve_realize_cold, _render_unit_writes) has no caller:
@@ -1111,7 +1123,12 @@ engine fetches, or baking into the guest image.
           when the whole tree is up; both moments are printed and audited
           (`netpolicy-deferred`, `netpolicy-loaded`). strict() + suspend()
           is refused before anything starts. spec_pf_guest covers the
-          phase decision. NOT RUN AT ALL: FreeBSD only. NB this changes
+          phase decision. RUN on GhostBSD 2026-12-22 with the example as
+          committed: DEFERRED for both, the agent pulled redis, policy
+          loaded after the tree was up, audit deferred then loaded, then
+          /add, the stranger block and the 1.1.1.1 block all hold. A
+          failed bring-up loaded no policy and tore down; strict() +
+          suspend() refused before anything started. NB this changes
           examples/silly_addition_bhyve_podman*.ae, which declare
           suspend(): their guests are now unfiltered during bring-up, as
           their own comments describe. If the tree fails to come up the
