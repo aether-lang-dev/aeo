@@ -46,6 +46,11 @@ record(node: string, kind: string, event: string, detail: string) -> string {
     prev = _last_hash(p)
     payload = _payload(node, kind, event, detail)
     h = _sha("${prev}${payload}")
+    // FAIL CLOSED: an entry with no hash is not an audit entry. Write nothing
+    // and say so, rather than a line that chains to nothing.
+    if string_length(h) != 64 {
+        return "audit: could not hash the entry — nothing was recorded"
+    }
     line = "${payload} prev=${prev} hash=${h}"
     // append (create the dir + file). One sh so a failed mkdir/append surfaces.
     esc = _shq(line)
@@ -83,6 +88,10 @@ verify(p: string) -> string {
             payload = _strip_chain(line)
             want = _sha("${prev}${payload}")
             got = _field(line, "hash=")
+            // an entry with no hash proves nothing, whatever it "matches"
+            if string_length(got) != 64 || string_length(want) != 64 {
+                return "audit: CHAIN BROKEN at entry ${_itoa(i)} — the entry carries no sha256 (written by an aeo that could not hash?)"
+            }
             if _eq(want, got) == 0 {
                 return "audit: CHAIN BROKEN at entry ${_itoa(i)} — recomputed ${want} but line claims ${got} (tampered/truncated?)"
             }
@@ -233,9 +242,18 @@ _field(line: string, key: string) -> string {
 }
 
 // sha256 of a string (via sha256sum). The chain link.
+// sha256 of `s`, lowercase hex, computed IN THIS PROCESS. "" only if hashing
+// itself fails. It used to shell out to `sha256sum`, which is in /sbin on
+// macOS and FreeBSD: with PATH=/usr/bin:/bin the command was not found, the
+// hash came back EMPTY, and every entry was written "prev=GENESIS hash=" —
+// a one-entry trail of those then verified as intact (found on the fleet,
+// 2026-12-22). The digest is the same one, so existing chains still verify.
 _sha(s: string) -> string {
-    out = _sh_out("printf '%s' ${_shq(s)} | sha256sum | cut -d' ' -f1")
-    return _chomp(out)
+    h, err = cryptography.sha256_hex(bytes(s))
+    if err != "" {
+        return ""
+    }
+    return h
 }
 
 _split_lines(body: string) -> ptr {

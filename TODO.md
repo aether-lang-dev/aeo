@@ -542,8 +542,10 @@ else. Start here, in this order:
   the report, not the grants; nothing forwards or cross-checks the entry, and
   an attacker with the agent user's rights can delete the whole file (a chain
   catches edits, not removal). An UNCONFINED exec boot writes no entry.
-- [ ] lib/audit shells to `sha256sum`, which macOS and FreeBSD do not ship, so
-  `aeo-agent audit` is Linux-only in practice (the confined route is too).
+- [x] lib/audit shelled to `sha256sum`, which is in /sbin on macOS and FreeBSD
+  and so not found with a short PATH. FIXED 2026-12-22: the hash is computed
+  in-process (same digest, old chains still verify). Not re-run on those two
+  boxes since.
 - [ ] FreeBSD peer (Capsicum) and macOS stay as they are: `spawn_socket` refuses
   on both, so `up_confined` is Linux-only by construction.
 
@@ -677,16 +679,29 @@ engine fetches, or baking into the guest image.
       (~5.8 MB/s, neither side CPU bound: ~90 ms idle per chunk), agent peak
       RSS 29.8 MB. bwrap local route on cachyos: reads, cannot write or
       create, `aeo down` removes it.
-      Found there, NOT fixed:
-      - the AUDIT CHAIN FAILS OPEN without `sha256sum` on PATH (it is in
-        /sbin on macOS and FreeBSD): `lib/audit` `_sha` returns "", every
-        entry is written `prev=GENESIS hash=`, a one-entry trail verifies
-        INTACT. deliver-live A4 fails on the Mac and ghostbsd for this.
-      - A6 fails on cachyos: the host-built agent mounted into the child
-        links libssl.so.4 (OpenSSL 4), debian:stable-slim has 3, the child
-        dies at once while the bring-up log says `run-ok`. The test's "cannot
-        write" check then passes vacuously.
-      - spec_deliver's "cannot be opened for writing" fails as root.
+      Found there, and FIXED the same day on the Chromebook (ae 0.986.0;
+      NOT yet re-run on the boxes that showed them):
+      - the AUDIT CHAIN FAILED OPEN without `sha256sum` on PATH (it is in
+        /sbin on macOS and FreeBSD): `lib/audit` `_sha` returned "", every
+        entry was written `prev=GENESIS hash=`, and a one-entry trail
+        verified INTACT. deliver-live A4 failed on the Mac and ghostbsd for
+        this. Now: the hash is computed in-process; `record` writes nothing
+        and returns an error if it has no hash; `verify` calls an entry
+        without a 64-character hash a broken chain. spec_audit 10 (two new:
+        a hashless entry is broken; hashing works with nothing on PATH).
+        A trail written by the old code on such a host now reads as BROKEN,
+        which is the truth about it.
+      - deliver-live's "cannot write" checks passed vacuously when
+        `podman exec` itself failed. They now need the shell inside the node
+        to have run and been refused.
+      - A6 on cachyos: the host-built agent mounted into the child links
+        libssl.so.4, debian:stable-slim has 3, the child dies at once. The
+        test now says SKIP with the loader's message when that is what
+        happened. STILL OPEN underneath: the agent's bring-up log says
+        `run-ok` and the delegate is accepted although the child died;
+        `podman run -d` returning 0 is all it checks.
+      - spec_deliver's "cannot be opened for writing" failed as root (root
+        ignores file modes). It is now skipped as root, with that reason.
       NOT PROVEN / OPEN:
       - the RUNNER's agent route (`_deliver_agent`, before a `delegate` to a
         guest's agent in a proxmox_vm, or kvm/bhyve with AEO_AGENT_PATH=1)

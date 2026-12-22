@@ -35,6 +35,10 @@ fail() { echo "FAIL: $1"; fails=$((fails + 1)); }
 has()  { case "$1" in *"$2"*) return 0 ;; *) return 1 ;; esac; }
 want()   { if has "$1" "$2"; then pass "$3"; else fail "$3"; echo "  wanted: $2"; echo "  got:    $1" | head -8; fi; }
 wantno() { if has "$1" "$2"; then fail "$3"; echo "  did not want: $2"; else pass "$3"; fi; }
+# the shell inside the node must have RUN and been refused: output with an
+# "rc=" and no "rc=0". (A failed `podman exec` has no rc= at all, and used to
+# count as "cannot write" — a pass that had checked nothing.)
+refused() { if has "$1" "rc=" && ! has "$1" "rc=0"; then pass "$2"; else fail "$2"; echo "  got: $1" | head -4; fi; }
 mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 sha()  { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 
@@ -181,10 +185,19 @@ else
     want "$rep" "report" "the agent accepts the delegate"
     i=0
     while [ $i -lt 60 ]; do podman container exists "aeo-$N-kid" 2>/dev/null && break; sleep 0.5; i=$((i + 1)); done
-    got="$(podman exec "aeo-$N-kid" cat /aeo/delivered/kid.txt 2>&1)"
-    want "$got" "for-the-child" "the child reads it at /aeo/delivered/kid.txt"
-    got="$(podman exec "aeo-$N-kid" sh -c 'echo x > /aeo/delivered/kid.txt; echo rc=$?' 2>&1)"
-    wantno "$got" "rc=0" "the child cannot write there"
+    sleep 1
+    klog="$(podman logs "aeo-$N-kid" 2>&1)"
+    if [ "$(podman inspect -f '{{.State.Running}}' "aeo-$N-kid" 2>/dev/null)" != "true" ] && has "$klog" "error while loading shared libraries"; then
+        # the child runs THIS host's agent binary inside $IMG; where the host's
+        # libraries are newer than the image's (cachyos: libssl.so.4) it cannot
+        # start, and there is no running child to look inside
+        echo "SKIP: the host-built agent cannot run inside $IMG ($(echo "$klog" | head -1)) — the child mount was not exercised"
+    else
+        got="$(podman exec "aeo-$N-kid" cat /aeo/delivered/kid.txt 2>&1)"
+        want "$got" "for-the-child" "the child reads it at /aeo/delivered/kid.txt"
+        got="$(podman exec "aeo-$N-kid" sh -c 'echo x > /aeo/delivered/kid.txt; echo rc=$?' 2>&1)"
+        refused "$got" "the child cannot write there"
+    fi
     podman rm -f "aeo-$N-kid" >/dev/null 2>&1
     kill "$APID" 2>/dev/null; APID=""
 fi
@@ -224,7 +237,7 @@ AE
     got="$(podman exec "$N-app" cat /aeo/delivered/app.jar 2>&1)"
     want "$got" "the-private-artifact" "the node reads its file at /aeo/delivered/app.jar"
     got="$(podman exec "$N-app" sh -c 'echo x > /aeo/delivered/app.jar; echo rc=$?; echo y > /aeo/delivered/new; echo rc=$?' 2>&1)"
-    wantno "$got" "rc=0" "the node cannot write there"
+    refused "$got" "the node cannot write there"
     [ "$(cat "$WORK/.aeo/delivered/$N-app/app.jar" 2>/dev/null)" = "the-private-artifact" ] && pass "the host copy is unchanged" || fail "the host copy is unchanged"
     aud="$(cat "$WORK/.aeo/audit.log" 2>/dev/null)"
     want "$aud" "sha256=$(sha "$WORK/secret.jar") route=local" "the audit chain has the delivery with its sha256"

@@ -88,6 +88,23 @@ main() {
             _ = fs.remove_tree(p)
         }
 
+        spec.it("an entry with no hash is a BROKEN chain, not an intact one") callback {
+            // what an aeo that could not find sha256sum used to write
+            p = "/tmp/aeo-spec-audit-nohash-${os.getpid()}.log"
+            _ = fs.write_atomic(p, bytes("{\"node\":\"web\",\"kind\":\"exec\",\"event\":\"confine\",\"detail\":\"x\"} prev=GENESIS hash=\n"))
+            v = verify(p)
+            spec.expect_int(string_contains(v, "CHAIN BROKEN")).to_equal(1,
+                "an empty recomputed hash equals an empty recorded one; that must not read as verified")
+            _ = fs.unlink(p)
+        }
+        spec.it("hashes without any program on PATH") callback {
+            old = os.getenv("PATH")
+            _ = os.setenv("PATH", "/nonexistent")
+            h = _sha("abc")
+            _ = os.setenv("PATH", old)
+            spec.expect_str(h).to_equal_str("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "sha256sum is in /sbin on macOS and FreeBSD; the chain must not depend on finding it")
+        }
         spec.it("a detail cannot pass itself off as the chain tail") callback {
             p = "/tmp/aeo-spec-audit-${os.getenv("USER")}.log"
             _ = fs.remove_tree(p)
