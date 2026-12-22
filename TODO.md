@@ -709,9 +709,8 @@ engine fetches, or baking into the guest image.
       NOT PROVEN / OPEN:
       - the RUNNER's agent route (`_deliver_agent`, before a `delegate` to a
         guest's agent in a proxmox_vm, or kvm/bhyve with AEO_AGENT_PATH=1)
-        compiles and has never run: it needs a VM. No VM image on any lab
-        box; what it takes is in the REPLY. The same sender code is
-        what the live test drives through `test/deliverer.ae`.
+        RAN on cachyos KVM 2026-12-22, only with workarounds for B1-B2
+        below; proxmox and bhyve not run.
       - musl, and the Pi fleet: not run.
       - READ FROM THE CODE 2026-12-22, not run: the runner NEVER sends
         `halt` (protocol.encode_halt has no caller in lib/ or bin/). On the
@@ -728,9 +727,30 @@ engine fetches, or baking into the guest image.
         Proven on loopback with podman (deliver-live A6: wrong token removes
         nothing; right token removes the container and the files; audited).
         The runner's down now sends it for a container in a proxmox_vm, or
-        in kvm/bhyve with AEO_AGENT_PATH=1: that half compiles and has NEVER
-        run (needs a VM). An agent older than the verb answers nothing, and
-        the runner reports that as a failed down rather than as gone.
+        in kvm/bhyve with AEO_AGENT_PATH=1. An agent older than the verb
+        answers nothing, and the runner reports that as a failed down
+        rather than as gone.
+        RUN 2026-12-22 on cachyos KVM (Debian 12 guest, REPLY "Case A"):
+        the runner's agent route DELIVERS: `aeo up` of a container in a
+        kvm_vm, the container reads `/aeo/delivered/app.jar` (sha256
+        matches, read-only), guest audit `deliver` with the sha256; a wrong
+        AEO_TOKEN_<host> is REFUSED (unauthorized), nothing started or
+        placed in the guest. Only with three workarounds, each a bug:
+        - B1 a kvm_vm is "up" 1 s after qemu (`_batchable` takes the
+          pidfile, the agent /health probe never runs); `_deliver_agent`
+          has no retry, so it hits a guest still booting.
+        - B2 `build_agent_seed` starts the guest agent with no HOME:
+          `refused:no-root`, no agent audit at all.
+        - B3 `aeo down` NEVER sends undelegate: `_engine_downable` only
+          exempts bhyve guests, so a container in kvm/proxmox goes to the
+          host's `down_many`. Report says `lingering`, child and files stay
+          in the guest; `aeo down` still exits 0.
+        - B4 undelegate itself works (via `aeo restart`: container gone,
+          `deliver-remove`), but takes 10.45 s (the child's PID 1 ignores
+          SIGTERM) against the runner's 10 s curl: read as "did not answer".
+        - B5 a re-deliver during that undelegate loses its node dir:
+          `cannot-place`.
+        Old agent (d2b52a7): undelegate "did not answer" in 1 s, as meant.
       - multi-hop was looked at (M6-ae's note, 2026-12-22) and NOT started:
         there is nothing for it to ride on. The runner brings up two levels
         (guest, container in guest); the child's agent is started with

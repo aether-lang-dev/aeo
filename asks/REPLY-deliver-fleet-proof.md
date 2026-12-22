@@ -220,3 +220,155 @@ repro directory was deleted with it.
 All three fixes hold on the boxes that showed the faults. Still open, as
 TODO.md says: the agent's child bring-up reports `run-ok` when the child
 dies at once.
+
+## Case A: KVM agent route (9f07f11)
+
+cachyos (x86_64, KVM, qemu-system-x86_64), 2026-12-22, aeo `9f07f11`, front
+door built there with ae 0.1010.0. The guest is Debian 12 genericcloud
+(`debian-12-genericcloud-amd64.qcow2`, SHA512 checked, kept in
+`~/aether-lab/aeo-deliver-proof/` on cachyos for re-runs). I booted it once by
+hand, apt-installed podman 4.3.1 in it, and loaded debian:stable-slim with
+`podman save | podman load` (no registry pull). I kept that as
+`kvm/base-podman.qcow2`, and each run got a fresh copy of it.
+
+The guest agents were built on ae-x64 (glibc 2.35, OpenSSL 3):
+- `aeo-agent-new` at 9f07f11, which has `undelegate`;
+- `aeo-agent-old` at d2b52a7, which does not.
+
+The composition is `kvm_vm("aeodpvm")` holding `container("aeodpctr")`, with
+`deliver(<5 MB file>, "app.jar")`. The run environment:
+- `AEO_AGENT_PATH=1` and `AEO_AGENT_PORT_aeodpvm=29460`;
+- `AEO_TOKEN_aeodpvm` set to a random token;
+- `AEO_AGENT_BIN` pointing at the guest agent.
+
+The driver's `mkisofs` came from a shim in the lab dir (`exec xorriso -as
+mkisofs "$@"`). Nothing was installed on cachyos.
+
+It took **three workarounds** to get the route to run, each for a real bug
+(B1 to B3 below). None was a code change:
+- `health("curl -fsS --max-time 3 http://127.0.0.1:29460/health")` on the
+  kvm_vm (B1);
+- `depends("aeodpvm")` on the container;
+- a seed of my own via `AEO_SEED_aeodpvm`: the driver's own user-data with
+  `HOME=/root` added to the agent's environment (B2).
+
+### Results
+
+1. **aeo up: PASS (with the workarounds).** `up ok`, 37 s from a cold boot.
+   In the guest:
+   - `podman exec aeo-aeodpctr sha256sum /aeo/delivered/app.jar` gives
+     `7841d0b4…7e5a69`, the source's sha256.
+   - The file is `-r--r--r--`. Writing it and creating beside it both say
+     `Read-only file system`.
+   - `/root/.aeo/delivered/aeodpctr` is 0700.
+   - The guest agent's audit has `deliver name=app.jar bytes=5000000
+     sha256=7841d0b4…7e5a69`, and `aeo-agent audit` says INTACT.
+   - The host audit has the same sha256 with `route=agent`.
+2. **Wrong token: PASS.** The VM was booted with the couriered token and the
+   runner was given another one:
+   ```
+   aeo: [aeodpctr] up failed: aeo: [aeodpctr] REFUSED — deliver(): agent at http://127.0.0.1:29460 did not take put-begin: refused (unauthorized)
+   ```
+   - The run report says `up failed`, and the host audit has
+     `deliver-refuse`.
+   - Booting the disk afterwards: `podman ps -a` is empty, and there is no
+     `/root/.aeo/delivered`.
+   - The guest agent wrote no audit entry for the refusal.
+3. **aeo down: FAIL.**
+   ```
+   aeo: [aeodpctr] WARNING still present after without window (2000ms) — lingering
+   aeo: run report: down failed -> ...
+   ```
+   The report has the container `lingering` with `call_ms: null`, and the VM
+   `halted`. Booting the disk afterwards:
+   - `aeo-aeodpctr` is still there (state `Created`).
+   - `/root/.aeo/delivered/aeodpctr` is still there.
+   - The audit has no `deliver-remove`.
+   - `undelegate` was never sent (B3).
+   - `aeo down` exited 0 although its report says failed.
+
+   To run the runner's undelegate code at all, I used `aeo restart aeodp.ae
+   aeodpctr`, which goes through `driver_down`:
+   ```
+   down: aeo: guest 'aeodpvm' agent did not answer undelegate 'aeodpctr' (an agent older than this verb answers nothing)
+   up FAILED: aeo: [aeodpctr] REFUSED — deliver(): agent at http://127.0.0.1:29460 did not place app.jar: refused:cannot-place
+   ```
+   The agent DID the undelegate:
+   - the container is gone from `podman ps -a`;
+   - the audit has `deliver-remove`;
+   - the chain is INTACT.
+
+   But the reply came too late (B4), and the re-delivery that followed lost
+   a race with it (B5).
+4. **Old agent (d2b52a7): the down is not reported gone.**
+   - `aeo restart` says `did not answer undelegate` within 1 s, as intended.
+   - `aeo down` reports `down failed` with the container `lingering`. That
+     outcome is right, but only because of B3: undelegate is never sent from
+     `aeo down` with the old agent or the new one.
+   - Exit code 0 again.
+
+### Bugs (runner/agent changes described, not made)
+
+- **B1. The kvm VM is promoted "up" about 1 s after qemu starts, long before
+  its agent answers.**
+  - `_batchable()` (lib/aeo/runner.ae) returns 1 for any kind with a
+    pidfile. A kvm_vm's readiness is therefore the batched `kill -0`, and
+    `driver_vm.probe`'s agent-path `/health` check never runs.
+  - `delegate` hid this with its own 40×3 s retry. `_deliver_agent` runs
+    first and has no retry, so on a fresh VM every deliver is refused with
+    `did not take put-begin: no answer`. Even with `depends("aeodpvm")` it
+    passed only once in three runs.
+  - Change: in `_batchable`, return 0 for `kvm`/`bhyve` when
+    `_agent_path_on()` is 1, so the per-node probe with the agent /health
+    runs.
+  - Belt and braces: have `_deliver_agent` wait for the agent's `/health`
+    with the same bound as `agent_delegate_at`'s retry, which also covers
+    proxmox, where the IP can come before the agent.
+- **B2. A seed-booted guest agent has no HOME, so it refuses every
+  delivery.** The reply is `refused:no-root`, and there is no agent audit
+  trail at all.
+  - cloud-init's runcmd runs without HOME, so `deliver.root()` returns "".
+  - Change: `build_agent_seed` (lib/driver_vm) should add
+    `HOME=/root`, or explicit `AEO_DELIVER_ROOT=/var/lib/aeo/delivered
+    AEO_AUDIT=/var/lib/aeo/agent-audit.log`, to the agent's env in the
+    runcmd.
+- **B3. `aeo down` never sends undelegate.**
+  - `_engine_downable()` returns 1 for a container nested in a kvm or
+    proxmox_vm guest; it only exempts bhyve, via `_in_bhyve_guest`. So the
+    container is swept by the HOST's `down_many` and never reaches
+    `driver_down`, where 9f07f11 put the undelegate.
+  - Change: exempt any container whose host is bhyve, kvm or proxmox_vm.
+    For example, generalise `_in_bhyve_guest` to "has a host whose kind is
+    a VM".
+  - Related: `aeo down` exits 0 when its report says `down failed`.
+- **B4. undelegate's reply outruns the runner's 10 s curl.**
+  - The child's PID 1 is `/aeo-agent`, which ignores SIGTERM, so the
+    agent's `podman rm -f` waits out podman's 10 s stop timeout. Measured
+    in the guest: 10.45 s, `StopSignal SIGTERM failed to stop container …
+    in 10 seconds, resorting to SIGKILL`.
+  - `_agent_post` uses `curl --max-time 10`, so a successful undelegate
+    reads as "did not answer", and the down is reported failed.
+  - Change: the agent's `_child_remove` uses `podman rm -f -t 0`, or the
+    child runs with `--init`, or the agent handles SIGTERM. And/or the
+    runner gives undelegate a longer timeout.
+- **B5. A delivery that arrives during an undelegate is lost.** After B4's
+  timeout, restart's re-deliver ran while the agent was still inside
+  undelegate. `_deliver_forget` then removed the node dir under the
+  in-flight transfer, and `put-end` failed `cannot-place`. Fixing B4
+  removes the trigger. The agent could also refuse a `put-begin` for a node
+  with an undelegate in progress.
+- Minor:
+  - The guest agent does not audit a put-begin refused for a wrong token.
+    Only the host's `deliver-refuse` records it.
+  - `lib/driver_vm` calls `mkisofs` by name. Hosts that have only
+    `xorriso` (cachyos) need a shim.
+
+### Left on cachyos
+
+In `~/aether-lab/aeo-deliver-proof/`, for re-runs:
+- the Debian image and SHA512SUMS;
+- `kvm/base-podman.qcow2` (1.1 GB, podman and debian:stable-slim loaded);
+- both agents, the seeds, the lab ssh key and the composition.
+
+No VM, unit, port, container, tap or `/tmp/aeo-seed-aeodpvm*` is left. (User
+NIC only; no taps were made.)
