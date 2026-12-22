@@ -329,9 +329,10 @@ _diag_level_not_up(booted: ptr, budget: int) {
                     }
                 }
             }
-            if gsaid == "failed" {
-                println("aeo: [${bn}] NOT UP at level timeout — the guest's agent reports it FAILED (its build failed, or its container exited)")
-                run_report.node_outcome(bn, "timeout", "the guest's agent reports the node failed: its build failed, or its container exited")
+            if string_index_of(gsaid, "failed") == 0 {
+                gwhy = _agent_failure_text(gsaid)
+                println("aeo: [${bn}] NOT UP at level timeout — the guest's agent reports it FAILED: ${gwhy}")
+                run_report.node_outcome(bn, "timeout", "the guest's agent reports the node failed: ${gwhy}")
             } else if string_length(verdict) > 0 {
                 println("aeo: [${bn}] NOT UP at level timeout — state=${sn}; kernel verdict: ${verdict}")
                 run_report.node_outcome(bn, "timeout", "not healthy inside its window; kernel verdict: ${verdict}")
@@ -1034,6 +1035,109 @@ _deliver_agent(nm: string, k: string, base: string, tok: string) -> string {
     return ""
 }
 
+// The agent's "failed:<why>" as a sentence.
+_agent_failure_text(st: string) -> string {
+    if string_contains(st, "image-absent") == 1 {
+        return "its image is not in the guest and the guest may not pull (it is behind a network policy from its first boot). Put the image in the guest's golden image, push it with push_image(), or declare a provisioning phase with suspend()"
+    }
+    if string_contains(st, "image-load") == 1 { return "the pushed image archive did not load" }
+    if string_contains(st, "build") == 1 { return "its build failed" }
+    if string_contains(st, "no-engine") == 1 { return "the guest has no container engine" }
+    if string_contains(st, "declaration") == 1 { return "the agent could not use its declaration" }
+    if string_contains(st, "run") == 1 { return "its container would not start" }
+    return "its container exited"
+}
+
+// The name an image archive travels under: i-th push_image() of a node.
+_push_name(i: int) -> string {
+    return "aeo-image-${string_from_int(i)}.tar"
+}
+
+_push_count(nm: string) -> int {
+    return deliver.entries_count(compose.get_push_images(nm))
+}
+
+_push_at(nm: string, i: int) -> string {
+    return deliver.entries_at(compose.get_push_images(nm), i)
+}
+
+// push_image(): refused before anything starts if there is no way to do it.
+_push_gate(nm: string, k: string) -> string {
+    n = _push_count(nm)
+    if n == 0 {
+        return ""
+    }
+    ok = 0
+    if _on_agent_route(nm, k) == 1 { ok = 1 }
+    if k == "container" || k == "docker" {
+        if string_length(compose.get_host(nm)) == 0 {
+            eng = compose.get_engine(nm)
+            if eng != "wslc" && eng != "wsl_podman" { ok = 1 }
+        }
+    }
+    if ok == 0 {
+        return "push_image(): no route. A local podman/docker container takes one, and so does a container in a guest reached through its agent (proxmox_vm, or kvm/bhyve with AEO_AGENT_PATH=1); the ssh route into a guest does not"
+    }
+    i = 0
+    while i < n {
+        src = _push_at(nm, i)
+        if fs.exists(src) == 0 {
+            return "push_image(): ${src} is not there"
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// LOCAL route: the host's engine loads each archive before the node starts.
+_push_local(nm: string, k: string, eng: string) -> string {
+    n = _push_count(nm)
+    i = 0
+    while i < n {
+        src = _push_at(nm, i)
+        sha, size, herr = deliver.file_sha256(src)
+        if herr != "" {
+            return "aeo: [${nm}] REFUSED — push_image(): cannot read ${src}"
+        }
+        bin = driver_linux.engine_resolve(eng)
+        if string_length(bin) == 0 {
+            return "aeo: [${nm}] REFUSED — push_image(): no container engine on this host"
+        }
+        av = list_new()
+        list_add(av, "load")
+        list_add(av, "-i")
+        list_add(av, src)
+        out, status, err = run_capture(bin, av, null)
+        list_free(av)
+        if status != 0 {
+            _ = audit.record(nm, k, "image-push-failed", _kept(nm, "${src}: ${out}"))
+            return "aeo: [${nm}] REFUSED — push_image(): the engine did not load ${src}: ${_kept(nm, out)}"
+        }
+        _ = audit.record(nm, k, "image-push", "archive=${src} sha256=${sha} route=local")
+        println("aeo: [${nm}] image archive loaded into the host engine (${src})")
+        i = i + 1
+    }
+    return ""
+}
+
+// AGENT route: each archive goes down the sealed channel as a delivered file;
+// the declaration then tells the agent to load it (lib/workload `load`).
+_push_agent(nm: string, k: string, base: string, tok: string) -> string {
+    n = _push_count(nm)
+    i = 0
+    while i < n {
+        src = _push_at(nm, i)
+        sha, size, err = deliver.push_to(base, tok, nm, _push_name(i), src)
+        if err != "" {
+            _ = audit.record(nm, k, "image-push-failed", _kept(nm, "${src}: ${err}"))
+            return "aeo: [${nm}] REFUSED — push_image(): ${err}"
+        }
+        _ = audit.record(nm, k, "image-push", "archive=${src} bytes=${size} sha256=${sha} route=agent")
+        i = i + 1
+    }
+    return ""
+}
+
 // 1 for a container that a guest's resident agent starts and stops.
 _on_agent_route(nm: string, k: string) -> int {
     if k != "container" { return 0 }
@@ -1067,7 +1171,13 @@ _workload_preflight() -> int {
     while i < n {
         nm = compose.name_at(i)
         k = compose.get_kind(nm)
-        if _on_agent_route(nm, k) == 1 {
+        pgerr = _push_gate(nm, k)
+        if string_length(pgerr) > 0 {
+            println("aeo: [${nm}] REFUSED — ${pgerr}")
+            run_report.node_outcome(nm, "failed", _kept(nm, "refused before anything started: ${pgerr}"))
+            _ = audit.record(nm, k, "image-push-refuse", _kept(nm, pgerr))
+            bad = bad + 1
+        } else if _on_agent_route(nm, k) == 1 {
             why = ""
             if workload.valid(_workload_spec(nm)) == "nothing-to-run" {
                 why = "it has no entrypoint(), dockerfile() or image()"
@@ -1081,6 +1191,15 @@ _workload_preflight() -> int {
                 println("aeo: [${nm}] REFUSED — a container in guest '${compose.get_host(nm)}': ${why}")
                 run_report.node_outcome(nm, "failed", _kept(nm, "refused before anything started: ${why}"))
                 _ = audit.record(nm, k, "workload-refuse", _kept(nm, why))
+                bad = bad + 1
+            }
+        }
+        if compose.netpolicy_phase(nm) == "after-up" {
+            if compose.get_strict(compose.get_system(nm)) == 1 {
+                serr = "suspend() declares a provisioning phase (the node runs unfiltered until the tree is up), and its system is strict(), which never runs a node unfiltered. Remove one"
+                println("aeo: [${nm}] REFUSED — ${serr}")
+                run_report.node_outcome(nm, "failed", "refused before anything started: ${serr}")
+                _ = audit.record(nm, k, "strict-refuse", serr)
                 bad = bad + 1
             }
         }
@@ -1189,6 +1308,20 @@ _workload_spec(nm: string) -> string {
         }
     }
     sp = workload.put(sp, "health", compose.get_health(nm))
+    pn = _push_count(nm)
+    pi = 0
+    while pi < pn {
+        sp = workload.put(sp, "load", _push_name(pi))
+        pi = pi + 1
+    }
+    // a bhyve guest whose policy goes on before it first boots can fetch
+    // nothing: tell its agent not to try
+    wh = compose.get_host(nm)
+    if compose.get_kind(wh) == "bhyve" {
+        if compose.netpolicy_phase(wh) == "before-start" {
+            sp = workload.put(sp, "pull", "never")
+        }
+    }
     rest = compose.get_env(nm)
     while string_length(rest) > 0 {
         pair = rest
@@ -1416,6 +1549,10 @@ driver_up(nm: string, k: string) -> string {
                 if dperr != "" {
                     return dperr
                 }
+                pierr = _push_agent(nm, k, base, gtok)
+                if pierr != "" {
+                    return pierr
+                }
                 wlerr = _workload_send(nm, k, base, gtok)
                 if wlerr != "" {
                     return wlerr
@@ -1439,6 +1576,10 @@ driver_up(nm: string, k: string) -> string {
                 if dperr != "" {
                     return dperr
                 }
+                pierr = _push_agent(nm, k, abase, tok)
+                if pierr != "" {
+                    return pierr
+                }
                 wlerr = _workload_send(nm, k, abase, tok)
                 if wlerr != "" {
                     return wlerr
@@ -1460,6 +1601,10 @@ driver_up(nm: string, k: string) -> string {
                 gbase = compose.entrypoint_lang_base(nm)
             }
             return driver_vm.guest_container_up(host, hip, nm, compose.get_dockerfile(nm), compose.get_entrypoint(nm), gbase, compose.entrypoint_lang_file(nm), compose.entrypoint_lang_run(nm), compose.get_image(nm), compose.get_expose(nm), _guest_env_flags(nm))
+        }
+        plerr = _push_local(nm, k, compose.get_engine(nm))
+        if plerr != "" {
+            return plerr
         }
         img = _container_image(nm, "")
         if string_starts_err(img) == 1 {
@@ -2075,9 +2220,34 @@ _report_end(cmd: string) {
     }
 }
 
+// The end of a provisioning phase: every deferred policy goes on now that the
+// tree is up. 1 if all loaded (or there were none).
+_netpolicy_late() -> int {
+    good = 1
+    n = compose.count()
+    i = 0
+    while i < n {
+        nm = compose.name_at(i)
+        if compose.netpolicy_phase(nm) == "after-up" {
+            config.put("aeo.run.nplate.${nm}", "now")
+            err = _preload_netpolicy(nm, compose.get_kind(nm))
+            config.put("aeo.run.nplate.${nm}", "")
+            if err != "" {
+                println(err)
+                good = 0
+            }
+        }
+        i = i + 1
+    }
+    return good
+}
+
 run_up() -> int {
     _report_begin("up")
     ok = _run_up_engine()
+    if ok == 1 {
+        _nl = _netpolicy_late()
+    }
     run_report.close_unreported("not-attempted", "abandoned")
     _report_end("up")
     return ok
@@ -2280,6 +2450,18 @@ _preload_netpolicy(nm: string, k: string) -> string {
     if host.family() != "bsd" {
         return ""
     }
+    // PROVISIONING PHASE: suspend(vm) in the composition means the guest and
+    // everything in it come up UNFILTERED (they may pull and install), and the
+    // policy goes on when the whole tree is up (_netpolicy_late). Said aloud
+    // and audited: for that time the node is not confined on the network.
+    if compose.netpolicy_phase(nm) == "after-up" {
+        if config.get("aeo.run.nplate.${nm}") != "now" {
+            config.put("aeo.run.npapplied.${nm}", "not yet (provisioning phase: loads when the tree is up)")
+            _ = audit.record(nm, k, "netpolicy-deferred", "suspend() declares a provisioning phase: unfiltered until the tree is up")
+            println("aeo: [${nm}] network policy DEFERRED — a provisioning phase is declared (suspend()): this node is UNFILTERED until the whole tree is up")
+            return ""
+        }
+    }
     // IPFW PREFLIGHT (the pf-redemption fix), now in the EARLY ordering: ipfw
     // shares pfil with pf and silently eats bridged guest packets, so the anchor
     // can load-but-not-bite while ipfw is on. Warn loudly; AEO_IPFW_OFF=1 opts
@@ -2302,7 +2484,11 @@ _preload_netpolicy(nm: string, k: string) -> string {
     if err == "" {
         config.put("aeo.run.npapplied.${nm}", "pf anchor ${pf.anchor_name(nm)} (loaded before start)")
         _ = audit.record(nm, k, "netpolicy-loaded", pf.anchor_name(nm))
-        println("aeo: [${nm}] pf deny-default policy loaded BEFORE start (anchor ${pf.anchor_name(nm)})")
+        if compose.netpolicy_phase(nm) == "after-up" {
+            println("aeo: [${nm}] pf deny-default policy loaded: the provisioning phase is over (anchor ${pf.anchor_name(nm)})")
+        } else {
+            println("aeo: [${nm}] pf deny-default policy loaded BEFORE start (anchor ${pf.anchor_name(nm)})")
+        }
         return ""
     }
     config.put("aeo.run.npapplied.${nm}", "no (pf load failed: ${_oneline(err)})")

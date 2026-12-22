@@ -230,6 +230,13 @@ lib/deliver/       deliver(src, name): PUSH a file into a node, so an inner node
                    the verbs are refused unsealed or on an agent with no
                    token. Audited on both sides; forgotten at down/halt.
                    `send` and `reply` are RESERVED words (hence push_to).
+(three ways in)    A guest policed from its first boot can fetch NOTHING. Its
+                   software arrives by PUSH (`push_image(tar)`, `deliver()`),
+                   by a GOLDEN image (aeo then forbids the pull and fails with
+                   a reason if the image is absent), or in a declared
+                   PROVISIONING PHASE (`suspend(vm)`: unfiltered until the
+                   tree is up, then the policy loads; refused under
+                   strict()). docs/operations/software-into-a-policed-guest.md.
 lib/workload/      What a NESTED node is, as one protocol field (`key:hex,…`):
                    image | dockerfile | entrypoint, env, health. `delegate`
                    carries only a name, so a guest's agent used to start a

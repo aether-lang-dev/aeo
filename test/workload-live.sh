@@ -23,6 +23,15 @@
 #      `failed`, not up and not pending for ever;
 #   6. `undelegate` removes the container, the declaration and the build files;
 #   7. with NO declaration, `delegate` still starts the old stand-in;
+#  11. push_image() through the front door: a LOCAL container runs an image
+#      that exists only as an archive (the host engine loads it; audited with
+#      its sha256); a missing archive, or a nested node on the ssh route,
+#      refuses before anything starts;
+#   9. a PUSHED image (push_image()): the archive arrives as a delivered file,
+#      the agent loads it into its engine, removes it, and runs the image; the
+#      node never sees the archive;
+#  10. a guest told not to pull fails at once with `failed:image-absent` when
+#      its image is not there;
 #   8. through the front door, with no VM: a nested node that declares what is
 #      not carried into a guest (command(), limit{}) is refused before
 #      anything starts, by name, and its guest VM is never attempted.
@@ -56,8 +65,10 @@ mkdir -p "$WORK" && cd "$WORK" || exit 1
 APID=""
 cleanup() {
     [ -n "$APID" ] && kill "$APID" 2>/dev/null
-    for c in df ep exits badbuild standin; do podman stop -t 0 "aeo-$N-$c" >/dev/null 2>&1; podman rm -f "aeo-$N-$c" >/dev/null 2>&1; done
+    for c in df ep exits badbuild standin push absent; do podman stop -t 0 "aeo-$N-$c" >/dev/null 2>&1; podman rm -f "aeo-$N-$c" >/dev/null 2>&1; done
     podman rmi -f "localhost/aeo-wl-$N-df:latest" "localhost/aeo-wl-$N-ep:latest" >/dev/null 2>&1
+    podman rm -f "$N-local" >/dev/null 2>&1
+    podman rmi -f "localhost/aeo-wlt-local:v1" "localhost/aeo-wlt-pushed:v1" >/dev/null 2>&1
     cd /; rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -253,6 +264,107 @@ if ae build "$ROOT/bin/aeo.ae" -o "$WORK/aeo" --lib "$ROOT/lib" >"$WORK/build-ae
     want "$J" "\"name\":\"$N-vm\",\"system\":\"aeowlpre\",\"kind\":\"kvm\",\"outcome\":\"not-attempted\"" "and the guest VM was never attempted"
 else
     tail -5 "$WORK/build-aeo.log"; fail "the front door did not build"
+fi
+
+echo "== 9. a PUSHED image: the agent loads the archive, removes it, and runs the image"
+PTAG="localhost/aeo-wlt-pushed:v1"
+printf 'FROM %s\nRUN echo from-the-pushed-image > /pushed\nCMD ["sh", "-c", "sleep 600"]\n' "$IMG" > "$WORK/Dockerfile.push"
+if podman build -q -t "$PTAG" -f "$WORK/Dockerfile.push" "$WORK" >"$WORK/push-build.log" 2>&1 \
+    && podman save -o "$WORK/pushed.tar" "$PTAG" >>"$WORK/push-build.log" 2>&1 \
+    && podman rmi -f "$PTAG" >>"$WORK/push-build.log" 2>&1; then
+    podman image exists "$PTAG" && fail "the image is gone from the engine before the push" || pass "the image is gone from the engine before the push"
+    out="$("$WORK/deliverer" "$BASE" "$TOK" "$N-push" aeo-image-0.tar "$WORK/pushed.tar" 2>&1 | tail -1)"
+    want "$out" "OK " "the archive goes down the delivery channel"
+    out="$("$WORK/workloader" "$BASE" "$TOK" "$N-push" image "$PTAG" load aeo-image-0.tar pull never 2>&1 | tail -1)"
+    want "$out" "OK held" "the declaration names the archive to load, and forbids a pull"
+    rep="$(post "delegate $TOK $N-push")"
+    rep="$(settle "$N-push")"
+    want "$rep" " up" "the node comes up from the pushed image"
+    got="$(podman exec "aeo-$N-push" cat /pushed 2>&1)"
+    want "$got" "from-the-pushed-image" "what runs is the pushed image"
+    [ ! -e "$WORK/droot/$N-push/aeo-image-0.tar" ] && pass "the archive was removed after the load" || fail "the archive is still in the delivery directory"
+    got="$(podman exec "aeo-$N-push" ls /aeo/delivered 2>&1)"
+    wantno "$got" "aeo-image" "the node does not see its own image archive"
+    want "$(cat "$WORK/audit.log")" "\"event\":\"image-load\"" "the load is audited"
+    post "undelegate $TOK $N-push" >/dev/null
+    podman rmi -f "$PTAG" >/dev/null 2>&1
+else
+    tail -5 "$WORK/push-build.log"; fail "could not build and save the image to push"
+fi
+
+echo "== 10. a guest that may not pull says so at once when its image is absent"
+out="$("$WORK/workloader" "$BASE" "$TOK" "$N-absent" image "localhost/aeo-wlt-not-there:v9" pull never 2>&1 | tail -1)"
+want "$out" "OK held" "the declaration is taken"
+t0=$(date +%s)
+rep="$(post "delegate $TOK $N-absent")"
+rep="$(settle "$N-absent")"
+t1=$(date +%s)
+want "$rep" "failed:image-absent" "status gives the reason: the image is absent and may not be pulled"
+[ $((t1 - t0)) -lt 20 ] && pass "and says so quickly ($((t1 - t0))s), not after a pull times out" || fail "it took $((t1 - t0))s"
+podman container exists "aeo-$N-absent" && fail "nothing was started" || pass "nothing was started"
+post "undelegate $TOK $N-absent" >/dev/null
+out="$("$WORK/workloader" "$BASE" "$TOK" "$N-badload" image "$IMG" load "../../etc/passwd" 2>&1 | tail -1)"
+want "$out" "refused:bad-load" "a load that is a path is refused"
+
+echo "== 11. push_image() through the front door: a local container"
+LTAG="localhost/aeo-wlt-local:v1"
+printf 'FROM %s\nRUN echo local-push > /pushed\nCMD ["sh", "-c", "sleep 600"]\n' "$IMG" > "$WORK/Dockerfile.local"
+if [ -x "$WORK/aeo" ] && podman build -q -t "$LTAG" -f "$WORK/Dockerfile.local" "$WORK" >"$WORK/local-build.log" 2>&1 \
+    && podman save -o "$WORK/local.tar" "$LTAG" >>"$WORK/local-build.log" 2>&1 \
+    && podman rmi -f "$LTAG" >>"$WORK/local-build.log" 2>&1; then
+    aeo() { AEO_HOME="$ROOT" AEO_WORK="$WORK/stage" "$WORK/aeo" "$@" 2>&1; }
+    cat > "$WORK/pushlocal.ae" <<AEOEOF
+import compose (system, container)
+import compose (image, push_image)
+exports ( aeo_orchestration )
+aeo_orchestration() {
+    system("aeowlpush") {
+        container("$N-local") {
+            push_image("$WORK/local.tar")
+            image("$LTAG")
+        }
+    }
+}
+AEOEOF
+    out="$(aeo up "$WORK/pushlocal.ae" --no-supervisor)"; rc=$?
+    [ "$rc" -eq 0 ] && pass "aeo up exits 0" || { fail "aeo up exited $rc"; echo "$out" | tail -8; }
+    want "$out" "image archive loaded into the host engine" "the host engine loaded the archive"
+    got="$(podman exec "$N-local" cat /pushed 2>&1)"
+    want "$got" "local-push" "the node runs the pushed image (it was not in the engine, and no registry has it)"
+    want "$(cat "$WORK/.aeo/audit.log")" "\"event\":\"image-push\"" "the push is audited"
+    want "$(cat "$WORK/.aeo/audit.log")" "sha256=$(sha256sum "$WORK/local.tar" | cut -d' ' -f1) route=local" "with the archive's sha256"
+    out="$(aeo down "$WORK/pushlocal.ae" --no-supervisor)"
+    podman rm -f "$N-local" >/dev/null 2>&1; podman rmi -f "$LTAG" >/dev/null 2>&1
+
+    sed "s|$WORK/local.tar|$WORK/not-there.tar|" "$WORK/pushlocal.ae" > "$WORK/pushmissing.ae"
+    out="$(aeo up "$WORK/pushmissing.ae" --no-supervisor)"; rc=$?
+    want "$out" "push_image(): $WORK/not-there.tar is not there" "a missing archive refuses the node"
+    want "$out" "nothing was started" "before anything starts"
+    [ "$rc" -ne 0 ] && pass "aeo up exits non-zero" || fail "aeo up exited 0"
+
+    cat > "$WORK/pushssh.ae" <<AEOEOF
+import compose (system, kvm_vm, container)
+import compose (cpus, memory, image, push_image)
+exports ( aeo_orchestration )
+aeo_orchestration() {
+    system("aeowlpushssh") {
+        vm = kvm_vm("$N-vm2") {
+            cpus(1)
+            memory("512M")
+            image("/nonexistent/disk.qcow2")
+            ctr = container("$N-nested2") {
+                push_image("$WORK/local.tar")
+                image("$LTAG")
+            }
+        }
+    }
+}
+AEOEOF
+    out="$(aeo up "$WORK/pushssh.ae" --no-supervisor)"; rc=$?
+    want "$out" "push_image(): no route" "a nested container NOT on the agent route refuses a pushed image"
+    want "$out" "nothing was started" "before anything starts"
+else
+    tail -5 "$WORK/local-build.log" 2>/dev/null; fail "could not prepare the local push (front door or image build)"
 fi
 
 echo

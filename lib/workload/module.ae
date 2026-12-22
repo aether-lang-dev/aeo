@@ -13,6 +13,12 @@
 // anything (a Dockerfile's newlines, an env value's spaces) and the whole spec
 // has no space in it. A key may repeat (`env`). Pure: no I/O, no state.
 //
+//   load   the NAME of an image archive already delivered for this node
+//          (push_image()): the agent loads it into its engine, then removes it
+//   pull   "never": the agent must not fetch an image; if what the node runs
+//          is not in the engine it fails at once and says so (the guest is
+//          behind a network policy from its first boot and could only time out)
+//
 // What it does NOT carry (so a nested node does not get it, on this route or
 // the ssh one): limit{}, constrain{}, attest(), publish(), share(). The
 // runner refuses nothing for those today; that is recorded in TODO.md.
@@ -97,6 +103,8 @@ _known(key: string) -> int {
     if string_equals(key, "base") == 1 { return 1 }
     if string_equals(key, "health") == 1 { return 1 }
     if string_equals(key, "env") == 1 { return 1 }
+    if string_equals(key, "load") == 1 { return 1 }
+    if string_equals(key, "pull") == 1 { return 1 }
     return 0
 }
 
@@ -207,6 +215,16 @@ valid(spec: string) -> string {
                             why = "bad-ep-file"
                         }
                     }
+                    if string_equals(key, "load") == 1 {
+                        if _plain_name(v) == 0 {
+                            why = "bad-load"
+                        }
+                    }
+                    if string_equals(key, "pull") == 1 {
+                        if string_equals(v, "never") == 0 {
+                            why = "bad-pull"
+                        }
+                    }
                 }
             }
         }
@@ -291,5 +309,12 @@ summary(spec: string) -> string {
     if count(spec, "health") > 0 {
         h = "yes"
     }
-    return "from=${how} ${what} env=${count(spec, "env")} health=${h}"
+    more = ""
+    if count(spec, "load") > 0 {
+        more = " loads=${count(spec, "load")}"
+    }
+    if count(spec, "pull") > 0 {
+        more = "${more} pull=never"
+    }
+    return "from=${how} ${what} env=${count(spec, "env")} health=${h}${more}"
 }

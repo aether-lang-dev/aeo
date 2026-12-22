@@ -356,6 +356,12 @@ grouped by what they declare:
   `/aeo/delivered/app.jar`. A local node gets a digest-checked copy; a node
   behind a resident agent gets it over the sealed channel. Audited with its
   sha256; removed on `aeo down`; a node with no route for it refuses to start.
+- **pushed images:** `push_image("target/app-image.tar")` — the same for a
+  container image: the engine that will run the node loads the archive, so
+  nothing pulls. With a golden image or a declared provisioning phase
+  (`suspend(vm)`), it is one of three ways to get software into a guest that
+  its network policy forbids to fetch
+  (`docs/operations/software-into-a-policed-guest.md`).
 - **supply chain:** `attest("sha256:…")` — pin a node's expected image digest;
   aeo verifies it before boot and refuses on mismatch.
 - **device claims:** `gpu("shared"|"exclusive")` (+ optional `gpu_device(pin)`) —

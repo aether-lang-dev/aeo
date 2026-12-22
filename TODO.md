@@ -1090,6 +1090,32 @@ engine fetches, or baking into the guest image.
           may overclaim. UNCHECKED.
         - aeo leaves /etc/pf.anchors/aeo-<vm> files after down.
         - the policy text does not say the host can reach every port.
+        THREE WAYS IN, ALL SUPPORTED (Paul, 2026-12-22: "We should support
+        all three"); docs/operations/software-into-a-policed-guest.md:
+        - PUSH: `push_image(tar)` on a container. Local: the host engine
+          loads it. Guest: the archive rides the delivery channel, the
+          agent loads it (workload `load`), removes it, runs the node.
+          PROVEN on the Chromebook: the agent half and the whole local
+          route through the front door (workload-live 9, 11). NOT RUN: the
+          runner sending an archive to a guest's agent (needs a VM).
+        - GOLDEN: nothing to build; a node in a bhyve guest policed from
+          its first boot is declared `pull never`, and an absent image
+          fails at once with a reason. PROVEN on loopback (workload-live
+          10: `failed:image-absent` in seconds). NOT RUN in a guest. Only
+          bhyve hosts set it (the only substrate whose guest policy is
+          proven to bite). The recipe cold path that would BUILD a golden
+          image (bhyve_realize_cold, _render_unit_writes) has no caller:
+          goldens are made by hand today.
+        - PROVISIONING PHASE: `suspend(vm)` now means what the example's
+          comments said. The policy is not loaded before start; it loads
+          when the whole tree is up; both moments are printed and audited
+          (`netpolicy-deferred`, `netpolicy-loaded`). strict() + suspend()
+          is refused before anything starts. spec_pf_guest covers the
+          phase decision. NOT RUN AT ALL: FreeBSD only. NB this changes
+          examples/silly_addition_bhyve_podman*.ae, which declare
+          suspend(): their guests are now unfiltered during bring-up, as
+          their own comments describe. If the tree fails to come up the
+          policy is never loaded and the teardown follows.
         - OPEN: workloads live in the agent's systemd cgroup, so restarting
           the agent kills them (the unit wants KillMode=process).
         - C1 placement, M6-ae's advice, NOT written: golden image holds

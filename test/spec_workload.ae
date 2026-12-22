@@ -60,6 +60,21 @@ main() {
             ok = workload.put(workload.put("", "entrypoint", "print(1)"), "ep_file", "app.py")
             spec.expect_str(workload.valid(ok)).to_equal_str("")
         }
+        spec.it("load names a delivered archive, never a path") callback {
+            s = workload.put(workload.put("", "image", "localhost/app:1"), "load", "aeo-image-0.tar")
+            spec.expect_str(workload.valid(s)).to_equal_str("")
+            spec.expect_str(workload.summary(s)).to_equal_str("from=image localhost/app:1 env=0 health=no loads=1")
+            bad = workload.put(workload.put("", "image", "x"), "load", "../../etc/shadow")
+            spec.expect_str(workload.valid(bad)).to_equal_str("bad-load",
+                "the agent joins this to its own delivery directory; a path would point it elsewhere")
+        }
+        spec.it("pull is 'never' or it is refused") callback {
+            s = workload.put(workload.put("", "image", "x"), "pull", "never")
+            spec.expect_str(workload.valid(s)).to_equal_str("")
+            spec.expect_str(workload.summary(s)).to_equal_str("from=image x env=0 health=no pull=never")
+            bad = workload.put(workload.put("", "image", "x"), "pull", "always")
+            spec.expect_str(workload.valid(bad)).to_equal_str("bad-pull")
+        }
         spec.it("the audit summary names what runs and never an env value") callback {
             s = workload.put("", "image", "docker.io/library/redis:alpine")
             s = workload.put(s, "env", "PASSWORD=hunter2")

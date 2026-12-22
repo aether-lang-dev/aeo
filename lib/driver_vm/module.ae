@@ -754,7 +754,11 @@ agent_undelegate_at(base: string, host_vm: string, child: string, token: string)
 agent_state_at(base: string, child: string, token: string) -> string {
     st = _agent_post(base, "status ${token} ${child}")
     if string_contains(st, " up") == 1 { return "up" }
-    if string_contains(st, " failed") == 1 { return "failed" }
+    f = string_index_of(st, " failed")
+    if f >= 0 {
+        // "failed" or "failed:<why>" — the last field of the report line
+        return string_substring(st, f + 1, string_length(st))
+    }
     if string_contains(st, " pending") == 1 { return "pending" }
     return ""
 }

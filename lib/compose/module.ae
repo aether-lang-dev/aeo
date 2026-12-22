@@ -45,7 +45,7 @@ exports (
     strict, get_strict,
     image, command, dockerfile, health, dataset, ip, depends, env, get_env, attest, get_attest,
     cpus, memory, nic, expose, wsl_distro, share, share_rw, get_shares,
-    deliver, get_delivers, grant_share,
+    deliver, get_delivers, grant_share, push_image, get_push_images, netpolicy_phase,
     gpu, gpu_device, get_gpu_mode, get_gpu_device, gpu_flags, gpu_alloc_error,
     guest_image, network, ssh_key,
     health_interval, health_budget, within, every, without, get_within_ms, get_without_ms,
@@ -546,6 +546,48 @@ deliver(_ctx: ptr, src: string, name: string) {
     }
 }
 get_delivers(nm: string) -> string { return config.get("aeo.cmp.delivers.${nm}") }
+
+// --- push_image(): PUSH a container image INTO the node's engine -------------------
+//
+// `push_image("target/app-image.tar")` hands the engine that will run this
+// container an image ARCHIVE from the orchestrating host (what `podman save`
+// or `docker save` writes), and it is LOADED there before the node starts.
+// `image("…")` still names what to run; the archive must provide it. This is
+// deliver() for images: the node's engine never pulls a private image with a
+// credential, and a node behind a deny-default network policy, which can
+// pull nothing at all, still gets its image. Repeatable (a base and an app).
+// A local container: the host engine loads it. A container in a guest: the
+// archive goes to the guest's agent over the sealed channel and the agent
+// loads it, then removes the archive. A route that cannot do it REFUSES.
+push_image(_ctx: ptr, tar: string) {
+    prev = config.get("aeo.cmp.pushimg.${_nm(_ctx)}")
+    if string_length(prev) == 0 {
+        config.put("aeo.cmp.pushimg.${_nm(_ctx)}", tar)
+    } else {
+        config.put("aeo.cmp.pushimg.${_nm(_ctx)}", "${prev}\n${tar}")
+    }
+}
+get_push_images(nm: string) -> string { return config.get("aeo.cmp.pushimg.${nm}") }
+
+// When does a guest's network policy go on?
+//   "before-start"  (the default) before the guest first boots. It can then
+//                   fetch NOTHING, ever: no image pull, no package install,
+//                   no DNS. What it runs must already be in its disk (a golden
+//                   image) or be pushed (deliver(), push_image()).
+//   "after-up"      the composition declared a PROVISIONING PHASE with
+//                   suspend(vm): the guest boots and everything inside it
+//                   comes up UNFILTERED (it may pull and install), and the
+//                   policy is loaded once the whole tree is up.
+//   ""              the node has no network policy.
+netpolicy_phase(vm: string) -> string {
+    if string_length(get_netpolicy(vm)) == 0 {
+        return ""
+    }
+    if string_length(get_suspended(vm)) > 0 {
+        return "after-up"
+    }
+    return "before-start"
+}
 
 env(_ctx: ptr, k: string, v: string) {
     prev = config.get("aeo.cmp.env.${_nm(_ctx)}")
@@ -1319,6 +1361,7 @@ reset_nodes() {
         // tree's mounts — a capability leak across compositions. Clear.
         config.put("aeo.cmp.shares.${nm}", "")
         config.put("aeo.cmp.delivers.${nm}", "")
+        config.put("aeo.cmp.pushimg.${nm}", "")
         i = i + 1
     }
     config.put("aeo.cmp.count", "0")

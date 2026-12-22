@@ -397,9 +397,37 @@ _workload_up(node: string) -> int {
         _wl_state(node, "failed:no-engine")
         return 1
     }
+    // PUSHED images first: each archive was delivered for this node; load it
+    // into the engine and remove it (it is not the node's to read, and the
+    // delivered directory is about to be mounted into it).
+    nl = workload.count(sp, "load")
+    li = 0
+    while li < nl {
+        lname = workload.at(sp, "load", li)
+        lpath = "${deliver.node_dir(deliver.root(), node)}/${lname}"
+        lv = list_new()
+        list_add(lv, "load")
+        list_add(lv, "-i")
+        list_add(lv, lpath)
+        lout, lst, lerr = run_capture("podman", lv, null)
+        list_free(lv)
+        if lst != 0 {
+            println("workload-up ${node}: loading the pushed image ${lname} failed:")
+            println(lout)
+            _wl_state(node, "failed:image-load")
+            _audit_deliver(node, "image-load-failed", "name=${lname}")
+            return 1
+        }
+        _c1, _c2, _c3 = fs.chmod(lpath, 384)
+        _ = fs.unlink(lpath)
+        println("workload-up ${node}: loaded the pushed image ${lname}")
+        _audit_deliver(node, "image-load", "name=${lname} (archive removed after the load)")
+        li = li + 1
+    }
     img = workload.get(sp, "image")
     df = workload.get(sp, "dockerfile")
     ep = workload.get(sp, "entrypoint")
+    nopull = workload.count(sp, "pull")
     if string_length(ep) > 0 {
         f = workload.get(sp, "ep_file")
         if string_length(f) == 0 { f = "app.py" }
@@ -441,6 +469,21 @@ _workload_up(node: string) -> int {
             return 1
         }
     }
+    if nopull > 0 {
+        // this guest may fetch nothing: an image that is not here will never
+        // arrive, so say so now instead of waiting on a pull that cannot work
+        ev = list_new()
+        list_add(ev, "image")
+        list_add(ev, "exists")
+        list_add(ev, img)
+        eo, est, ee = run_capture("podman", ev, null)
+        list_free(ev)
+        if est != 0 {
+            println("workload-up ${node}: image ${img} is not in this guest's engine and may not be pulled")
+            _wl_state(node, "failed:image-absent")
+            return 1
+        }
+    }
     _gone = _child_remove(node)
     rv = list_new()
     list_add(rv, "run")
@@ -451,6 +494,9 @@ _workload_up(node: string) -> int {
     // its localhost, and a declared port is reachable at the guest's address
     list_add(rv, "--network")
     list_add(rv, "host")
+    if nopull > 0 {
+        list_add(rv, "--pull=never")
+    }
     dbase = deliver.root()
     if string_length(dbase) > 0 {
         dd = deliver.node_dir(dbase, node)
@@ -505,7 +551,7 @@ _wl_status(node: string) -> string {
     }
     stt = string_trim(stt)
     if string_contains(stt, "failed") == 1 {
-        return "failed"
+        return stt                           // "failed:<why>", one spaceless token
     }
     iv = list_new()
     list_add(iv, "inspect")
