@@ -550,3 +550,77 @@ pf flushes of my two anchors were set on a 60-minute timer. Afterwards:
 - **For a container on the host itself, on the HOST.**
   `_container_image` (runner.ae:573-637) calls
   `driver_linux.build_from_containerfile` or `driver_linux.build`.
+
+## Case A re-run (be148f9)
+
+Same box, image and base disk: a fresh copy of `base-podman.qcow2` per run.
+The guest agent was rebuilt from be148f9 on ae-x64; the old one is still
+d2b52a7. **All three workarounds are dropped.** The composition is a plain
+`kvm_vm` holding a `container` with `deliver()`:
+- no `health()`, no `depends()`, no `AEO_SEED_*`;
+- the mkisofs shim is removed. cachyos has no `mkisofs` and no
+  `genisoimage`, so the driver's fallback built the seed with `xorriso -as
+  mkisofs` (1.6 MB ISO; its user-data has `HOME=/root`).
+
+1. **up: PASS.** `up ok`, exit 0, 37 s.
+   - `sha256sum /aeo/delivered/app.jar` in the container gives
+     `7841d0b4…7e5a69`, the source's.
+   - The file is `-r--r--r--`; a write and a create both fail with
+     `Read-only file system`.
+   - The node dir is 0700. The guest audit has `deliver` with the sha256,
+     and the chain is INTACT.
+2. **Wrong token: PASS.**
+   ```
+   aeo: [aeodpctr] up failed: aeo: [aeodpctr] REFUSED — deliver(): agent at http://127.0.0.1:29460 did not take put-begin: refused (unauthorized)
+   ```
+   - Exit 1. Booted afterwards, the guest has no containers and no
+     `/root/.aeo/delivered`.
+   - Minor: the partial teardown prints `down failed: … rejected undelegate
+     'aeodpctr': unauthorized (token mismatch)`, then `gone`, and the down
+     report is `ok`. The node never started, so `ok` is right, but the
+     printed "down failed" line reads oddly.
+3. **down: PASS on everything aeo reports; the guest side is proven via
+   restart.**
+   - Exit 0, `down ok`, the container `stopped` with `call_ms` 730, the VM
+     `halted`. No "did not answer". Done in under 1 s, well inside the 15 s
+     window.
+   - Booting the disk afterwards: `aeo-aeodpctr` is gone from `podman ps
+     -a`.
+   - The delivered dir `aeodpctr/` was still on disk with no
+     `deliver-remove` in the guest audit. Before the down it held `app.jar`.
+
+   The leftover dir is a durability effect, not a missed undelegate. The
+   runner halts the VM about 10 ms after undelegate answers, by stopping
+   qemu with no guest shutdown. Podman's own state is synced, so the
+   container removal survived; the agent's `rmdir` and audit append were
+   still in the guest page cache and were lost. A watch loop over ssh in
+   the guest could not catch the gap either: it sampled every ~80 ms and
+   the connection died with the VM.
+
+   So I ran the same handler where the VM survives. `aeo restart aeodp.ae
+   aeodpctr` (driver_down, then up) took 3.3 s and printed no "did not
+   answer":
+   - the container ID changed (`23630026260d` to `2ab05c9e1574`);
+   - the guest audit reads `deliver`, `deliver-remove`, `deliver`, INTACT;
+   - the re-delivered file has the right sha256 (no `cannot-place`, so B5's
+     trigger is gone).
+
+   Worth deciding: should the guest agent fsync its audit trail (and the
+   delivered-dir removal), or should the kvm halt do an ACPI shutdown?
+   Today the last guest-side audit entries of a teardown do not survive
+   it.
+4. **Old agent (d2b52a7): PASS.** `aeo down` exit 1, 16 s:
+   ```
+   aeo: [aeodpctr] down failed: aeo: guest 'aeodpvm' agent did not answer undelegate 'aeodpctr' (an agent older than this verb answers nothing)
+   aeo: [aeodpctr] WARNING still present after without window (15000ms) — lingering
+   aeo: run report: down failed -> ...
+   aeo: down FAILED: something is still there — see `aeo report`
+   ```
+   Minor: in the report the container has `call_ms: null`, and its detail
+   is only `still present after its 15000ms window`. The "did not answer"
+   reason appears on the console but not in the report.
+
+Clean-up: no VM, unit, qemu, port or seed of mine is left. `run.qcow2` is
+deleted; the Debian image, `base-podman.qcow2`, both agents and the seeds
+are kept in `~/aether-lab/aeo-deliver-proof/` on cachyos. The ae-x64 build
+dir is deleted.

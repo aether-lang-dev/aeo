@@ -709,8 +709,7 @@ engine fetches, or baking into the guest image.
       NOT PROVEN / OPEN:
       - the RUNNER's agent route (`_deliver_agent`, before a `delegate` to a
         guest's agent in a proxmox_vm, or kvm/bhyve with AEO_AGENT_PATH=1)
-        RAN on cachyos KVM 2026-12-22, only with workarounds for B1-B2
-        below; RAN on GhostBSD bhyve the same day (REPLY "Case B"), only
+        RAN on cachyos KVM 2026-12-22, with no workarounds since be148f9; RAN on GhostBSD bhyve the same day (REPLY "Case B"), only
         with the guest agent planted by hand and a 127.0.0.1 forwarder
         (C1, C2 below); proxmox not run.
       - musl, and the Pi fleet: not run.
@@ -787,8 +786,17 @@ engine fetches, or baking into the guest image.
         Ubuntu guest, podman: the same, 29.7 s; and its `aeo down` sends
         undelegate, the container and the file go, the removal is audited.
         Wrong token refuses on both. Both needed workarounds, for these:
-        FIXED after case A (written on the Chromebook, where the agent half
-        and the suite were re-run; NOT yet re-run on a VM):
+        FIXED after case A, and RE-RUN on cachyos KVM at be148f9 with all
+        three workarounds dropped (no health(), no depends(), aeo's own seed
+        built by `xorriso -as mkisofs`, no mkisofs on PATH): up ok in 37 s,
+        file read with the right sha256 and read-only; wrong token REFUSED,
+        nothing in the guest; `aeo down` exit 0, container `stopped`
+        (undelegate answered in 0.73 s), gone from the guest; `aeo restart`
+        shows the agent removing the files (`deliver-remove`) and
+        re-delivering without `cannot-place`; old agent: `down failed`,
+        exit 1. Not seen in the guest after `aeo down`: the delivered dir
+        and `deliver-remove` (the VM is killed ~10 ms later, the guest's
+        unsynced writes are lost; see REPLY). The fixes:
         - a kvm/bhyve guest on the agent path was promoted "up" a second
           after qemu started (it was batched on its pidfile), so the
           delivery got no answer. Now it takes the per-node probe, which
