@@ -1035,6 +1035,28 @@ engine fetches, or baking into the guest image.
           host's path to 9450 and 22.
         - with an OLD agent in a running guest, teardown gets no answer to
           `present` and reports the never-started stand-in as lingering.
+        PF FOR A bhyve GUEST, REWRITTEN 2026-12-22 (Paul's go-ahead came
+        through M6-ae's session), TEXT ONLY, NOT RUN ON FreeBSD:
+        compose.pf_rules_for now writes, for a bhyve guest X:
+          block in from $X / block in to $X      (every protocol)
+          pass out to $X                         (the host's path, with state)
+          pass in proto tcp …                    (one per flow BOTH ends allow)
+        A pass is written only if the other end's policy allows the flow
+        too, so the last matching rule is the same verdict in every guest's
+        anchor whatever order pf reads them in. "Ingress from anyone" is
+        followed by a block for each policed guest whose egress forbids it.
+        spec_pf_guest 11. A jail keeps the old host-stack rules (block
+        first, tcp only): NOT re-measured, so UDP/ICMP for jails is OPEN.
+        CONSEQUENCES to expect on the box, none of them softened:
+        - a policed guest cannot pull an image, apt-install, or ask the
+          host's resolver (DNS is not passed). db_vm is deny_egress and
+          pulled redis:alpine in round 2: it will not now. The image has to
+          be in the guest (golden image) or pushed. This is the push-not-
+          pull position meeting the examples.
+        - the rules assume the measured path (pfil_member=1, pfil_bridge=0,
+          pfil_local_phys=0). Another sysctl setting moves where pf sees
+          packets; aeo does not check them.
+        - the host can still reach every port of a guest.
         - OPEN: workloads live in the agent's systemd cgroup, so restarting
           the agent kills them (the unit wants KillMode=process).
         - C1 placement, M6-ae's advice, NOT written: golden image holds

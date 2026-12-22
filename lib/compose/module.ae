@@ -1632,6 +1632,11 @@ pf_rules_for(vm: string) -> string {
     if string_length(pol) == 0 {
         return ""
     }
+    // A bhyve GUEST is policed where pf actually sees its packets (below).
+    // Everything else (a jail, on the host's own stack) keeps the rules here.
+    if get_kind(vm) == "bhyve" {
+        return _pf_guest_rules(vm, pol)
+    }
     rules = ""
     rest = pol
     // walk comma-separated entries
@@ -1667,6 +1672,149 @@ pf_rules_for(vm: string) -> string {
     }
     return "${block}\n${rules}"
 }
+// ---- a bhyve guest's rules --------------------------------------------------
+//
+// MEASURED on FreeBSD 15.1 (pflog + tcpdump; pfil_member=1, pfil_bridge=0,
+// pfil_local_phys=0), which is what these rules are written to:
+//   guest -> internet   seen `in` on the bridge with the guest's OWN address,
+//                       then `out` on the uplink already NATed to the host's
+//   guest -> guest      `in` on the sender's tap, then `out` on the receiver's
+//   host  -> guest      `out` on the bridge from the host's address
+// So every packet a guest sends is first seen as `in … from $guest`, and that
+// is the one place both its EGRESS and its peer's INGRESS can be decided. The
+// old rules blocked `out … from $guest`, which matches none of these: a
+// deny_egress() guest reached the internet. They were also `proto tcp` only:
+// a stranger guest reached a policed one over UDP and ICMP.
+//
+//   block in from $X            everything X sends, any protocol
+//   block in to $X              everything sent to X through this host
+//   pass  out to $X             the HOST's own path to X (its agent, ssh), and
+//                               the second step of a flow already passed `in`.
+//                               Stated, with state, because a packet that
+//                               matches no rule is passed WITHOUT state and
+//                               X's replies would then hit `block in from $X`
+//   pass  in proto tcp …        one per flow allowed by BOTH ends
+//
+// BOTH ENDS: each guest has its own anchor, pf takes the LAST matching rule,
+// and the anchors' order is not ours to choose. If X's anchor passed a flow
+// that the peer's anchor blocks, the verdict would depend on load order. So a
+// pass is written only when the other end's policy allows the flow too (or
+// the other end has no policy at all); then the last matching rule in EVERY
+// anchor is the same verdict. An "ingress from anyone" pass is followed by a
+// block for each policed guest whose own egress does not allow it.
+//
+// NOT allowed implicitly: DNS to the host's resolver, the guest's podman
+// pulling an image, apt. A policed guest reaches what it declares, nothing
+// else; peers' addresses come to it in env, artifacts by deliver().
+_pf_guest_rules(vm: string, pol: string) -> string {
+    rules = "block in from $${vm}\nblock in to $${vm}\npass out to $${vm}"
+    rest = pol
+    more = 1
+    while more == 1 {
+        idx = string_index_of(rest, ", ")
+        entry = rest
+        if idx >= 0 {
+            entry = string_substring(rest, 0, idx)
+            rest = string_substring(rest, idx + 2, string_length(rest))
+        } else {
+            more = 0
+        }
+        r = _pf_guest_rule_of(vm, entry)
+        if string_length(r) > 0 {
+            rules = "${rules}\n${r}"
+        }
+    }
+    return rules
+}
+
+// 1 if `vm`'s netpolicy has exactly this entry.
+_np_has(vm: string, want: string) -> int {
+    rest = get_netpolicy(vm)
+    more = 1
+    while more == 1 {
+        idx = string_index_of(rest, ", ")
+        entry = rest
+        if idx >= 0 {
+            entry = string_substring(rest, 0, idx)
+            rest = string_substring(rest, idx + 2, string_length(rest))
+        } else {
+            more = 0
+        }
+        if string_equals(entry, want) == 1 {
+            return 1
+        }
+    }
+    return 0
+}
+
+// May `src` send to `dst` on tcp `port`, as far as dst's INGRESS goes?
+_np_ingress_ok(dst: string, src: string, port: string) -> int {
+    if string_length(get_netpolicy(dst)) == 0 {
+        return 1                             // dst is not policed
+    }
+    if _np_has(dst, "ingress:${port}") == 1 { return 1 }
+    if _np_has(dst, "ingress:${port}<-${src}") == 1 { return 1 }
+    return 0
+}
+
+// … and as far as src's EGRESS goes?
+_np_egress_ok(src: string, dst: string, port: string) -> int {
+    if string_length(get_netpolicy(src)) == 0 {
+        return 1                             // src is not policed
+    }
+    return _np_has(src, "egress->${dst}:${port}")
+}
+
+_pf_guest_rule_of(vm: string, entry: string) -> string {
+    // ingress:PORT<-PEER
+    arrow = string_index_of(entry, "<-")
+    if arrow >= 0 {
+        port = string_substring(entry, 8, arrow)
+        peer = string_substring(entry, arrow + 2, string_length(entry))
+        if _np_egress_ok(peer, vm, port) == 0 {
+            return ""                        // the peer may not send it: no pass
+        }
+        return "pass in proto tcp from $${peer} to $${vm} port ${port}"
+    }
+    // egress->TGT:PORT
+    if string_index_of(entry, "egress->") == 0 {
+        rest2 = string_substring(entry, 8, string_length(entry))
+        colon = string_index_of(rest2, ":")
+        tgt = string_substring(rest2, 0, colon)
+        port2 = string_substring(rest2, colon + 1, string_length(rest2))
+        if _np_ingress_ok(tgt, vm, port2) == 0 {
+            return ""                        // the target does not accept it
+        }
+        return "pass in proto tcp from $${vm} to $${tgt} port ${port2}"
+    }
+    // ingress:PORT (from anyone) — but not the DENY-ALL marker
+    if string_index_of(entry, "ingress:") == 0 {
+        port3 = string_substring(entry, 8, string_length(entry))
+        if string_contains(port3, "DENY-ALL") == 1 {
+            return ""
+        }
+        out = "pass in proto tcp to $${vm} port ${port3}"
+        // "anyone" does not include a policed guest whose own egress forbids it
+        n = count()
+        i = 0
+        while i < n {
+            o = name_at(i)
+            if string_equals(o, vm) == 0 {
+                if get_kind(o) == "bhyve" {
+                    if string_length(get_netpolicy(o)) > 0 {
+                        if _np_egress_ok(o, vm, port3) == 0 {
+                            out = "${out}\nblock in proto tcp from $${o} to $${vm} port ${port3}"
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return out
+    }
+    return ""
+}
+
 // one pf pass line for a single netpolicy entry (or "" for DENY-ALL markers).
 _pf_rule_of(vm: string, entry: string) -> string {
     // ingress:PORT<-PEER

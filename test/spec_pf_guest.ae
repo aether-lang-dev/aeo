@@ -1,0 +1,122 @@
+// The pf rules for a bhyve GUEST: policed where pf sees a guest's packets
+// (`in … from $guest`), every protocol, and a pass only for a flow BOTH ends
+// allow, so the verdict does not depend on which guest's anchor loads last.
+// Pure text; the live half is run on FreeBSD (see TODO.md).
+import std.spec
+import compose (system, bhyve_vm, jail, constrain, ingress_from, egress, ingress, deny_egress, deny_ingress, pf_rules_for)
+import std.string
+
+_has(r: string, line: string) -> int {
+    return string.contains("\n${r}\n", "\n${line}\n")
+}
+
+declare() {
+    system("pfguest") {
+        db = bhyve_vm("db_vm") { }
+        py = bhyve_vm("python_vm") { }
+        st = bhyve_vm("stranger_vm") { }
+        op = bhyve_vm("open_vm") { }
+        lo = bhyve_vm("lonely_vm") { }
+        un = bhyve_vm("unpoliced_vm") { }
+        jl = jail("a_jail") { }
+        constrain(db) {
+            ingress_from(6379, "python_vm")
+            deny_egress()
+        }
+        constrain(py) {
+            egress("db_vm", 6379)
+            egress("lonely_vm", 5432)       // lonely_vm does not accept it
+            egress("unpoliced_vm", 80)      // unpoliced_vm has no policy
+            ingress(8080)
+        }
+        constrain(st) {
+            deny_egress()
+        }
+        constrain(op) {
+            egress("python_vm", 8080)
+            ingress_from(9000, "stranger_vm")   // stranger_vm may not send it
+        }
+        constrain(lo) {
+            deny_ingress()
+            deny_egress()
+        }
+        constrain(jl) {
+            ingress(80)
+            deny_egress()
+        }
+    }
+}
+
+main() {
+    fw = spec.init()
+    declare()
+    spec.describe(fw, "pf rules for a bhyve guest") {
+        spec.it("deny-default is every protocol, in the direction pf sees a guest's packets") callback {
+            r = pf_rules_for("db_vm")
+            spec.expect_int(_has(r, "block in from $db_vm")).to_be_truthy(
+                "a guest's packet to the internet is seen `in` on the bridge, before NAT; `block out … from` never matched it")
+            spec.expect_int(_has(r, "block in to $db_vm")).to_be_truthy()
+            spec.expect_int(string.contains(r, "block in proto tcp")).to_equal(0,
+                "a tcp-only block let a stranger reach this guest over UDP and ICMP")
+            spec.expect_int(string.contains(r, "block out")).to_equal(0)
+        }
+        spec.it("the host's own path to the guest is stated, so its replies have state") callback {
+            spec.expect_int(_has(pf_rules_for("db_vm"), "pass out to $db_vm")).to_be_truthy(
+                "a packet matching no rule passes WITHOUT state; the guest's reply would hit `block in from`")
+        }
+        spec.it("blocks come before every pass, and nothing is quick") callback {
+            r = pf_rules_for("python_vm")
+            firstpass = string.index_of(r, "pass in")
+            spec.expect_int(firstpass > 0).to_be_truthy()
+            spec.expect_int(string.index_of(r, "block in from $python_vm") < firstpass).to_be_truthy()
+            spec.expect_int(string.index_of(r, "block in to $python_vm") < firstpass).to_be_truthy()
+            spec.expect_int(string.contains(r, "quick")).to_equal(0)
+        }
+        spec.it("a flow both ends allow is passed in BOTH anchors, as the same rule") callback {
+            flow = "pass in proto tcp from $python_vm to $db_vm port 6379"
+            spec.expect_int(_has(pf_rules_for("db_vm"), flow)).to_be_truthy()
+            spec.expect_int(_has(pf_rules_for("python_vm"), flow)).to_be_truthy(
+                "whichever anchor pf reads last, its last matching rule for this flow is a pass")
+        }
+        spec.it("an egress the target does not accept gets NO pass") callback {
+            r = pf_rules_for("python_vm")
+            spec.expect_int(string.contains(r, "to $lonely_vm")).to_equal(0,
+                "a pass here could be the last match and override lonely_vm's own block")
+        }
+        spec.it("an ingress the peer may not send gets NO pass") callback {
+            r = pf_rules_for("open_vm")
+            spec.expect_int(string.contains(r, "port 9000")).to_equal(0,
+                "stranger_vm is deny_egress; open_vm's pass must not override that")
+        }
+        spec.it("an egress to an unpoliced node is passed") callback {
+            spec.expect_int(_has(pf_rules_for("python_vm"),
+                "pass in proto tcp from $python_vm to $unpoliced_vm port 80")).to_be_truthy()
+        }
+        spec.it("ingress from anyone excludes a policed guest whose egress forbids it") callback {
+            r = pf_rules_for("python_vm")
+            spec.expect_int(_has(r, "pass in proto tcp to $python_vm port 8080")).to_be_truthy()
+            spec.expect_int(_has(r, "block in proto tcp from $db_vm to $python_vm port 8080")).to_be_truthy()
+            spec.expect_int(_has(r, "block in proto tcp from $stranger_vm to $python_vm port 8080")).to_be_truthy()
+            spec.expect_int(_has(r, "block in proto tcp from $lonely_vm to $python_vm port 8080")).to_be_truthy()
+            spec.expect_int(string.contains(r, "from $open_vm to $python_vm port 8080")).to_equal(0,
+                "open_vm declared egress to python_vm:8080, so it is not re-blocked")
+            spec.expect_int(string.contains(r, "from $unpoliced_vm")).to_equal(0)
+            p = string.index_of(r, "pass in proto tcp to $python_vm port 8080")
+            b = string.index_of(r, "block in proto tcp from $db_vm to $python_vm port 8080")
+            spec.expect_int(p < b).to_be_truthy("the exclusion must come AFTER the pass it narrows (last match)")
+        }
+        spec.it("a deny-everything guest has no pass in at all") callback {
+            r = pf_rules_for("lonely_vm")
+            spec.expect_str(r).to_equal_str("block in from $lonely_vm\nblock in to $lonely_vm\npass out to $lonely_vm")
+        }
+        spec.it("an unpoliced guest gets no rules") callback {
+            spec.expect_str(pf_rules_for("unpoliced_vm")).to_equal_str("")
+        }
+        spec.it("a jail keeps the host-stack rules (not re-measured, not changed here)") callback {
+            r = pf_rules_for("a_jail")
+            spec.expect_int(_has(r, "block out proto tcp from $a_jail")).to_be_truthy()
+            spec.expect_int(_has(r, "pass in proto tcp to $a_jail port 80")).to_be_truthy()
+        }
+    }
+    return spec.run_summary(fw)
+}
