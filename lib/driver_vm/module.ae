@@ -36,7 +36,7 @@ import death (unit_death_line)
 
 exports (
     name,
-    up, bhyve_up, guest_container_up, guest_container_probe, guest_container_down, agent_delegate, agent_delegate_at, agent_delegate_fire, agent_undelegate_at, agent_present_at, agent_wait_health, agent_status, agent_status_at, build_agent_seed, exec_capture, down, probe,
+    up, bhyve_up, guest_container_up, guest_container_probe, guest_container_down, agent_delegate, agent_delegate_at, agent_delegate_fire, agent_undelegate_at, agent_present_at, agent_state_at, agent_wait_health, agent_status, agent_status_at, build_agent_seed, exec_capture, down, probe,
     show_death_argv, death_state, guest_death_state, agent_death_at, agent_death_line, bhyve_death_state, bhyve_death_from_log, qemu_argv_shared,
     bhyve_argv, qemu_argv, qemu_argv_arch, bhyvectl_destroy_argv,
     pidfile_for, bootrom_path
@@ -747,6 +747,16 @@ agent_undelegate_at(base: string, host_vm: string, child: string, token: string)
     }
     // NOT the reply itself: a report line carries the token.
     return "aeo: guest '${host_vm}' agent reports it could not remove '${child}' (its container is still in the guest)"
+}
+
+// agent_state_at(base, child, token) — the agent's own word for a nested node:
+// "up", "failed", "pending", or "" when it did not answer.
+agent_state_at(base: string, child: string, token: string) -> string {
+    st = _agent_post(base, "status ${token} ${child}")
+    if string_contains(st, " up") == 1 { return "up" }
+    if string_contains(st, " failed") == 1 { return "failed" }
+    if string_contains(st, " pending") == 1 { return "pending" }
+    return ""
 }
 
 // agent_present_at(base, child, token) — 1 unless the guest's agent says the

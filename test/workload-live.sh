@@ -22,7 +22,10 @@
 #   5. a workload whose container exits, and one whose build fails, report
 #      `failed`, not up and not pending for ever;
 #   6. `undelegate` removes the container, the declaration and the build files;
-#   7. with NO declaration, `delegate` still starts the old stand-in.
+#   7. with NO declaration, `delegate` still starts the old stand-in;
+#   8. through the front door, with no VM: a nested node that declares what is
+#      not carried into a guest (command(), limit{}) is refused before
+#      anything starts, by name, and its guest VM is never attempted.
 #
 # NOT proven here: the runner's half (it sends the declaration before every
 # delegate, and refuses the node if the agent does not take it). That needs a
@@ -216,6 +219,41 @@ post "undelegate $TOK $N-standin" >/dev/null
 post "undelegate $TOK $N-ep" >/dev/null
 post "undelegate $TOK $N-exits" >/dev/null
 post "undelegate $TOK $N-badbuild" >/dev/null
+
+echo "== 8. the runner refuses, before anything starts, a nested node it cannot carry"
+# no VM is needed: the composition alone decides this, so nothing is booted
+cat > "$WORK/uncarried.ae" <<AEOEOF
+import compose (system, kvm_vm, container)
+import compose (cpus, memory, image, command, limit, limit_maxproc)
+exports ( aeo_orchestration )
+aeo_orchestration() {
+    system("aeowlpre") {
+        vm = kvm_vm("$N-vm") {
+            cpus(1)
+            memory("512M")
+            image("/nonexistent/disk.qcow2")
+            ctr = container("$N-nested") {
+                image("$IMG")
+                command("sleep 600")
+                limit("$N-nested") { limit_maxproc(32) }
+            }
+        }
+    }
+}
+AEOEOF
+if ae build "$ROOT/bin/aeo.ae" -o "$WORK/aeo" --lib "$ROOT/lib" >"$WORK/build-aeo.log" 2>&1; then
+    out="$(AEO_AGENT_PATH=1 AEO_HOME="$ROOT" AEO_WORK="$WORK/stage" "$WORK/aeo" up "$WORK/uncarried.ae" --no-supervisor 2>&1)"; rc=$?
+    want "$out" "REFUSED — a container in guest '$N-vm'" "the nested node is refused"
+    want "$out" "command() limit{}" "and the refusal names what would have been dropped"
+    want "$out" "nothing was started" "nothing was started"
+    [ "$rc" -ne 0 ] && pass "aeo up exits non-zero ($rc)" || fail "aeo up exited 0"
+    wantno "$out" "lingering" "the teardown of a tree that never started calls nothing lingering"
+    J="$(cat "$(ls "$WORK"/.aeo/reports/*-up.json | tail -1)")"
+    want "$J" "refused before anything started" "the run report gives the reason"
+    want "$J" "\"name\":\"$N-vm\",\"system\":\"aeowlpre\",\"kind\":\"kvm\",\"outcome\":\"not-attempted\"" "and the guest VM was never attempted"
+else
+    tail -5 "$WORK/build-aeo.log"; fail "the front door did not build"
+fi
 
 echo
 if [ "$fails" -eq 0 ]; then

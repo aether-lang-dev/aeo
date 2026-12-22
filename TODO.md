@@ -1012,6 +1012,29 @@ engine fetches, or baking into the guest image.
         exiting image is seen at the window, not in 17 s); undelegate left
         the built image in the guest; the refusal for an empty answer read
         "the agent answered .".
+        THIRD ROUND (f3cbcc0; REPLY rounds 3): both cases pass. GhostBSD:
+        the whitelist works with the generated rules alone (2+3=5, 40+2=42,
+        pass counters rise), a third guest is blocked on TCP 6379, down on
+        podman 3.4.4 leaves nothing. cachyos: a never-healthy node fails at
+        its window (177 s, was 656), an old agent is refused in words that
+        read, nested command()/limit{} are refused. Found, and FIXED after
+        (Chromebook only, through the front door, no VM): the
+        uncarried-field refusal now happens BEFORE any node starts; a node
+        the guest's agent calls failed says so in the report (written, not
+        run); a nested node whose guest is not running is not asked after
+        at teardown (it was "lingering").
+        STILL OPEN from round 3:
+        - SECURITY: the generated pf rules are `proto tcp` only. A third
+          guest reached db over UDP and with ping. Same change as P2.
+        - P2's packet path is now MEASURED (pflog, tcpdump; pfil_member=1,
+          pfil_bridge=0, pfil_local_phys=0): guest-to-internet is seen
+          `in on vm-aeonat` with the guest's own address, before NAT;
+          guest-to-guest is `in on <src tap>` then `out on <dst tap>`;
+          host-to-guest is `out on vm-aeonat`, replies on state. So egress
+          can be blocked `in on <bridge> from $vm` without cutting the
+          host's path to 9450 and 22.
+        - with an OLD agent in a running guest, teardown gets no answer to
+          `present` and reports the never-started stand-in as lingering.
         - OPEN: workloads live in the agent's systemd cgroup, so restarting
           the agent kills them (the unit wants KillMode=process).
         - C1 placement, M6-ae's advice, NOT written: golden image holds

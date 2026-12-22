@@ -317,7 +317,22 @@ _diag_level_not_up(booted: ptr, budget: int) {
             if k == "proxmox_ct" {
                 verdict = death.death_cause(driver_proxmox.death_state(bn))
             }
-            if string_length(verdict) > 0 {
+            // a node a guest's agent started: the agent knows whether it is
+            // still coming up or has FAILED (its build failed, or its
+            // container exited); say which, not just "not healthy"
+            gsaid = ""
+            if string_length(verdict) == 0 {
+                if _on_agent_route(bn, k) == 1 {
+                    gbase = _agent_base(compose.get_host(bn))
+                    if string_length(gbase) > 0 {
+                        gsaid = driver_vm.agent_state_at(gbase, bn, _agent_route_token(bn))
+                    }
+                }
+            }
+            if gsaid == "failed" {
+                println("aeo: [${bn}] NOT UP at level timeout — the guest's agent reports it FAILED (its build failed, or its container exited)")
+                run_report.node_outcome(bn, "timeout", "the guest's agent reports the node failed: its build failed, or its container exited")
+            } else if string_length(verdict) > 0 {
                 println("aeo: [${bn}] NOT UP at level timeout — state=${sn}; kernel verdict: ${verdict}")
                 run_report.node_outcome(bn, "timeout", "not healthy inside its window; kernel verdict: ${verdict}")
                 _ = audit.record(bn, k, "death", verdict)
@@ -1019,6 +1034,61 @@ _deliver_agent(nm: string, k: string, base: string, tok: string) -> string {
     return ""
 }
 
+// 1 for a container that a guest's resident agent starts and stops.
+_on_agent_route(nm: string, k: string) -> int {
+    if k != "container" { return 0 }
+    h = compose.get_host(nm)
+    if string_length(h) == 0 { return 0 }
+    hk = compose.get_kind(h)
+    if hk == "proxmox_vm" { return 1 }
+    if _agent_path_on() == 1 {
+        if hk == "kvm" || hk == "bhyve" { return 1 }
+    }
+    return 0
+}
+
+_agent_route_token(nm: string) -> string {
+    h = compose.get_host(nm)
+    tok = _agent_token(h)
+    if string_length(tok) == 0 {
+        if compose.get_kind(h) == "proxmox_vm" { tok = "aeo-dev-token" }
+    }
+    return tok
+}
+
+// BEFORE any node starts: a nested node whose declaration cannot be sent to
+// its guest's agent is refused now, from the composition alone. (It used to
+// be found only when its turn came, after its VM had booted.) Returns how
+// many were refused.
+_workload_preflight() -> int {
+    bad = 0
+    n = compose.count()
+    i = 0
+    while i < n {
+        nm = compose.name_at(i)
+        k = compose.get_kind(nm)
+        if _on_agent_route(nm, k) == 1 {
+            why = ""
+            if workload.valid(_workload_spec(nm)) == "nothing-to-run" {
+                why = "it has no entrypoint(), dockerfile() or image()"
+            } else {
+                unc = _workload_uncarried(nm)
+                if string_length(unc) > 0 {
+                    why = "these are declared on it and are not carried into a guest:${unc}. Declare them on the guest VM, or remove them"
+                }
+            }
+            if string_length(why) > 0 {
+                println("aeo: [${nm}] REFUSED — a container in guest '${compose.get_host(nm)}': ${why}")
+                run_report.node_outcome(nm, "failed", _kept(nm, "refused before anything started: ${why}"))
+                _ = audit.record(nm, k, "workload-refuse", _kept(nm, why))
+                bad = bad + 1
+            }
+        }
+        i = i + 1
+    }
+    return bad
+}
+
 // Teardown's question: is the node still there? For a container a guest's
 // agent started, ask that agent whether its engine still has the container.
 // `status` would not do: once the declaration is forgotten it says "not up"
@@ -1035,6 +1105,11 @@ _still_there(nm: string, k: string) -> int {
                 if hk == "kvm" || hk == "bhyve" { ag = 1 }
             }
             if ag == 1 {
+                if hk == "kvm" || hk == "bhyve" {
+                    if driver_vm.probe(hk, h, "true") == 0 {
+                        return 0             // the guest is not running
+                    }
+                }
                 base = _agent_base(h)
                 if string_length(base) == 0 {
                     return 0                 // no guest address: the guest is not running
@@ -1641,6 +1716,13 @@ _driver_down_kind(nm: string, k: string) -> string {
             }
             if _agent_path_on() == 1 {
                 if dhk == "kvm" || dhk == "bhyve" {
+                    // a guest that is not running holds no running child:
+                    // nothing to ask, and nobody to ask it of (a refused or
+                    // never-started tree used to wait 15 s here and then call
+                    // the node lingering)
+                    if driver_vm.probe(dhk, dh, "true") == 0 {
+                        return ""
+                    }
                     dbase = _agent_base(dh)
                     if string_length(dbase) == 0 {
                         return "aeo: nested '${nm}' — guest '${dh}' has no address for its agent"
@@ -2041,6 +2123,10 @@ run_down() {
 
 _run_up_engine() -> int {
     n = compose.count()
+    if _workload_preflight() > 0 {
+        println("aeo: nothing was started")
+        return 0
+    }
     // LEVEL-PARALLEL bring-up. Each pass boots a whole TOPOLOGICAL LEVEL — every
     // node whose depends() target is already up — CONCURRENTLY, then a single
     // barrier awaits the level before the next. Independent nodes no longer
