@@ -197,6 +197,13 @@ else
         want "$got" "for-the-child" "the child reads it at /aeo/delivered/kid.txt"
         got="$(podman exec "aeo-$N-kid" sh -c 'echo x > /aeo/delivered/kid.txt; echo rc=$?' 2>&1)"
         refused "$got" "the child cannot write there"
+        rep="$(curl -sS --max-time 30 -X POST --data "undelegate wrong-token $N-kid" "$BASE3/dispatch" 2>/dev/null)"
+        podman container exists "aeo-$N-kid" && pass "undelegate with a wrong token removes nothing" || fail "undelegate with a wrong token removes nothing"
+        rep="$(curl -sS --max-time 30 -X POST --data "undelegate $TOK $N-kid" "$BASE3/dispatch" 2>/dev/null)"
+        want "$rep" " down" "undelegate reports the child down"
+        podman container exists "aeo-$N-kid" && fail "undelegate removes the child container" || pass "undelegate removes the child container"
+        [ ! -e "$WORK/droot3/$N-kid" ] && pass "and what was delivered for it" || fail "and what was delivered for it"
+        want "$(cat "$WORK/audit3.log")" "deliver-remove" "and audits the removal"
     fi
     podman rm -f "aeo-$N-kid" >/dev/null 2>&1
     kill "$APID" 2>/dev/null; APID=""

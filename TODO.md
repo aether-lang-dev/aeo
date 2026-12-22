@@ -722,6 +722,15 @@ engine fetches, or baking into the guest image.
         side is ready (`halt` stops the node and forgets its files, proven
         on loopback); the runner's down needs to send it. The delivered
         file's life is bounded by the VM's, not the node's, until then.
+        WRITTEN 2026-12-22, half proven: a new agent verb `undelegate
+        <tok> <child>` removes the child container (`aeo-<child>`; `halt`
+        would not, it stops a node by its own name) and forgets its files.
+        Proven on loopback with podman (deliver-live A6: wrong token removes
+        nothing; right token removes the container and the files; audited).
+        The runner's down now sends it for a container in a proxmox_vm, or
+        in kvm/bhyve with AEO_AGENT_PATH=1: that half compiles and has NEVER
+        run (needs a VM). An agent older than the verb answers nothing, and
+        the runner reports that as a failed down rather than as gone.
       - multi-hop was looked at (M6-ae's note, 2026-12-22) and NOT started:
         there is nothing for it to ride on. The runner brings up two levels
         (guest, container in guest); the child's agent is started with

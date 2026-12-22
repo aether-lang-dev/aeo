@@ -626,6 +626,22 @@ _dispatch_verb(me: string, token: string, line: string, was_sealed: int) -> stri
         }
         return protocol.encode_report(token, node, dl)
     }
+    if v == "undelegate" {
+        // The reverse of `delegate`: stop the child container I started for
+        // this node (aeo-<node>) and forget what was delivered for it. `halt`
+        // does not do this: it stops a node I BOOTED, under its own name.
+        // Reports "down" only once the engine no longer has the container.
+        println("aeo-agent[${me}]: undelegate ${node}")
+        if deliver.name_ok(node) == 0 {
+            return protocol.encode_report(token, node, "failed")
+        }
+        ust = "down"
+        if _child_remove(node) == 0 {
+            ust = "failed"
+        }
+        _deliver_forget(node)
+        return protocol.encode_report(token, node, ust)
+    }
     if v == "halt" {
         println("aeo-agent[${me}]: halt ${node}")
         _de = _down_node(node, protocol.arg2_of(line))
@@ -1143,6 +1159,27 @@ _fire_child_async(token: string, child: string) {
 // The podman flag that shows a child what was delivered to it, read-only, at
 // deliver.in_node_dir(); "" when nothing was. (No :Z — an SELinux relabel is
 // the operator's call, as for share().)
+// Remove the child container started for a delegate. 1 iff the engine no
+// longer has it afterwards (it was removed, or was never there).
+_child_remove(child: string) -> int {
+    av = list_new()
+    list_add(av, "rm")
+    list_add(av, "-f")
+    list_add(av, "aeo-${child}")
+    out, status, err = run_capture("podman", av, null)
+    list_free(av)
+    cv = list_new()
+    list_add(cv, "container")
+    list_add(cv, "exists")
+    list_add(cv, "aeo-${child}")
+    out2, st2, err2 = run_capture("podman", cv, null)
+    list_free(cv)
+    if st2 == 0 {
+        return 0
+    }
+    return 1
+}
+
 _delivered_mount(child: string) -> string {
     base = deliver.root()
     if string_length(base) == 0 {

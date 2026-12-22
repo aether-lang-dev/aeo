@@ -36,7 +36,7 @@ import death (unit_death_line)
 
 exports (
     name,
-    up, bhyve_up, guest_container_up, guest_container_probe, guest_container_down, agent_delegate, agent_delegate_at, agent_delegate_fire, agent_status, agent_status_at, build_agent_seed, exec_capture, down, probe,
+    up, bhyve_up, guest_container_up, guest_container_probe, guest_container_down, agent_delegate, agent_delegate_at, agent_delegate_fire, agent_undelegate_at, agent_status, agent_status_at, build_agent_seed, exec_capture, down, probe,
     show_death_argv, death_state, guest_death_state, agent_death_at, agent_death_line, bhyve_death_state, bhyve_death_from_log, qemu_argv_shared,
     bhyve_argv, qemu_argv, qemu_argv_arch, bhyvectl_destroy_argv,
     pidfile_for, bootrom_path
@@ -705,6 +705,24 @@ agent_delegate_fire(base: string, host_vm: string, child: string, token: string)
         dtries = dtries + 1
     }
     return "aeo: guest '${host_vm}' agent never accepted delegate '${child}' (agent up on :9450?)"
+}
+// agent_undelegate_at(base, ...) — the teardown twin of agent_delegate_at: ask
+// the guest's resident agent to stop the child container it started for
+// `child` and to forget what was delivered for it. "" once the agent reports
+// the child down. An agent that does not answer is an ERROR here, not "gone":
+// the caller decides what an unreachable guest means.
+agent_undelegate_at(base: string, host_vm: string, child: string, token: string) -> string {
+    rep = _agent_post(base, "undelegate ${token} ${child}")
+    if string_contains(rep, "unauthorized") == 1 {
+        return "aeo: guest '${host_vm}' agent rejected undelegate '${child}': unauthorized (token mismatch)"
+    }
+    if string_contains(rep, " down") == 1 {
+        return ""
+    }
+    if string_length(rep) == 0 {
+        return "aeo: guest '${host_vm}' agent did not answer undelegate '${child}' (an agent older than this verb answers nothing)"
+    }
+    return "aeo: guest '${host_vm}' agent could not remove '${child}': ${rep}"
 }
 // One-shot health probe of a nested node via the guest's agent `status` verb.
 // Returns 1 if the child reports up, else 0. Used by the runner's driver_probe

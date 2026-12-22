@@ -1429,7 +1429,27 @@ _driver_down_kind(nm: string, k: string) -> string {
         // was stopped, and teardown reported it "lingering".)
         dh = compose.get_host(nm)
         if dh != "" {
-            if compose.get_kind(dh) == "bhyve" {
+            // Started by a guest's resident agent (`delegate`): it is stopped
+            // the same way. It used to fall through to the HOST's podman,
+            // which has no such container, so the child and anything
+            // delivered for it lived on until the VM was destroyed.
+            dhk = compose.get_kind(dh)
+            if dhk == "proxmox_vm" {
+                dgip = driver_proxmox.guest_ip(dh)
+                if string_length(dgip) > 0 {
+                    dtok = _agent_token(dh)
+                    if string_length(dtok) == 0 { dtok = "aeo-dev-token" }
+                    return driver_vm.agent_undelegate_at("http://${dgip}:${string_from_int(_agent_port(dh))}", dh, nm, dtok)
+                }
+                // no guest IP: the guest is not running, so neither is its child
+                return ""
+            }
+            if _agent_path_on() == 1 {
+                if dhk == "kvm" || dhk == "bhyve" {
+                    return driver_vm.agent_undelegate_at("http://127.0.0.1:${string_from_int(_agent_port(dh))}", dh, nm, _agent_token(dh))
+                }
+            }
+            if dhk == "bhyve" {
                 return driver_vm.guest_container_down(dh, ipam.resolve_ip(compose.get_system(dh), dh), nm)
             }
         }

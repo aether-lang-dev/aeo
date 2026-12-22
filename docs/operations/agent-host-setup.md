@@ -269,7 +269,9 @@ What the agent decides, not the parent:
 
 Each placement and each refusal is written to this host's audit trail
 (`deliver`, `deliver-refuse`, with the sha256), and `halt <node>` removes
-everything delivered to that node (`deliver-remove`). A child container the
+everything delivered to that node (`deliver-remove`). `undelegate <token> <child>`
+does the same for a child started by `delegate`, and removes that child's
+container (`aeo-<child>`). A child container the
 agent starts for a `delegate` gets the node's directory mounted read-only at
 `/aeo/delivered`.
 
