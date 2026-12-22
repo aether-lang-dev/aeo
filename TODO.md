@@ -909,6 +909,25 @@ engine fetches, or baking into the guest image.
               = D1 (podman 3.4.4, no `rm -t`), and its cleanup uses `-t 0`
               too, so it leaves aeo-aeo-wlt-exits/-standin behind (removed
               by hand).
+            RE-RUN at f3cbcc0 on cachyos KVM (REPLY "Case A round 3"):
+            W1 FIXED: health("false") fails at the window, `aeo up` returns
+            in 177 s (was 656), teardown 0.3 s `down ok`. W2 FIXED: after
+            down and a hard halt the guest has no container, no
+            aeo-wl-aeodpctr image (base kept), empty delivered/workload
+            dirs, `deliver-remove`/`workload-remove`, chain INTACT. W3 FIXED
+            ("the agent gave an empty answer (it does not know the verb)").
+            command() and limit{} on the nested node are REFUSED by name.
+            workload-live: ae-x64 (podman 3.4.4) 45 pass, 0 FAIL, nothing
+            leaked; cachyos 44 + 1 SKIP. OPEN from it:
+            - an exiting image now reports `timeout … state=BOOTING (never
+              became ready)` at the window (161 s), not that it exited: the
+              reason is lost.
+            - the uncarried-field refusal comes after the VM has booted
+              (36 s); it is knowable from the composition before anything
+              starts.
+            - after an old agent's refusal, the teardown's `present` gets no
+              answer, so a container that was never started is reported
+              `lingering` and the down `failed` (15.6 s).
           NOT carried to a nested node, on this route or the ssh one:
           limit{}, constrain{}, attest(), publish(), share(), expose(),
           and command()/exec_entrypoint() (neither route has a field).

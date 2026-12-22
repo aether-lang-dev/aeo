@@ -1030,3 +1030,58 @@ of a flow, or every packet that has no state.
 - **The same directions held for TCP, UDP and ICMP.** What differs is that
   the generated rules are `proto tcp` only, so UDP and ICMP are not
   filtered on any path.
+
+## Case A round 3 (f3cbcc0)
+
+cachyos KVM, same base disk (a fresh copy per run). Guest agents rebuilt on
+ae-x64: f3cbcc0, and be148f9 as the old one. The compositions are the same
+`good.ae`, `badhealth.ae` and `exits.ae`, plus `cmd.ae` (good.ae plus
+`command("sleep 600")`) and `lim.ae` (good.ae plus `limit("aeodpctr") {
+limit_maxproc(32) }`).
+
+1. **badhealth: PASS.** `aeo up` exits 1 after **177 s** (it was 656 s). The
+   node is `timeout` at 153.8 s (`never became ready in 120000ms`). The
+   teardown down report is `ok` in 292 ms.
+2. **good.ae: PASS.**
+   - up: `up ok` in 43 s; the marker, `GREETING=hello from aeo with spaces`
+     and the sha256 as before.
+   - down: exit 0, the container `stopped` (305 ms).
+   - Booting the disk after the hard halt:
+     - no containers;
+     - images: only `docker.io/library/debian`, so **the built
+       `localhost/aeo-wl-aeodpctr` is gone**;
+     - the delivered and workload dirs are empty;
+     - the audit has `deliver`, `workload`, `deliver-remove` and
+       `workload-remove`, chain INTACT.
+3. **exits.ae: fails at the window, as intended.** `aeo up` exits 1 after
+   161 s; the node is `timeout` at 137.8 s, and the teardown is `ok` in
+   223 ms. The detail is now `not healthy inside its window (state=BOOTING
+   (never became ready in 120000ms))`. Round 2 said `nested node 'aeodpctr'
+   failed in guest`. That the image exited is no longer in the report.
+4. **Uncarried fields: PASS.**
+   ```
+   aeo: [aeodpctr] up failed: aeo: [aeodpctr] REFUSED — its declaration cannot be sent to the guest's agent: these are declared on it and are not carried into a guest: command(). Declare them on the guest VM, or remove them
+   aeo: [aeodpctr] up failed: aeo: [aeodpctr] REFUSED — its declaration cannot be sent to the guest's agent: these are declared on it and are not carried into a guest: limit{}. Declare them on the guest VM, or remove them
+   ```
+   - Exit 1 for both, and both are audited `workload-refuse` with the same
+     text.
+   - The refusal comes only after the VM has booted (36 s), although the
+     composition alone already shows it.
+5. **test/workload-live.sh: PASS.**
+   - **ae-x64** (podman 3.4.4): all passed, 45 PASS, 0 FAIL, 0 SKIP. No
+     `aeo-wlt` container or `aeo-wl` image left.
+   - **cachyos** (podman 6.2.1): all passed, 44 PASS, 1 SKIP (the stand-in;
+     libssl.so.4). Nothing left.
+6. **Old agent's refusal: reads sensibly.**
+   ```
+   aeo: [aeodpctr] up failed: aeo: [aeodpctr] REFUSED — the agent at http://127.0.0.1:29460 did not take the declared workload: the agent gave an empty answer (it does not know the verb). (An agent older than this verb would start a stand-in container, not what was declared. AEO_AGENT_STANDIN=1 accepts that.)
+   ```
+   Exit 1. New side effect: the partial teardown asks the old agent
+   `present`, gets no answer, and reports the never-started container
+   `WARNING still present after without window (15000ms) — lingering`. The
+   down report is `failed` after 15.6 s. That fails closed, but it claims
+   something is there when nothing was started.
+
+Clean-up: no VM, unit, qemu, port or seed of mine is left, `run.qcow2` is
+deleted, and so is the ae-x64 build dir. The kept images, agents and
+compositions are in `~/aether-lab/aeo-deliver-proof/` on cachyos.
