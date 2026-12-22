@@ -53,7 +53,7 @@ mkdir -p "$WORK" && cd "$WORK" || exit 1
 APID=""
 cleanup() {
     [ -n "$APID" ] && kill "$APID" 2>/dev/null
-    for c in df ep exits badbuild standin; do podman rm -f -t 0 "aeo-$N-$c" >/dev/null 2>&1; done
+    for c in df ep exits badbuild standin; do podman stop -t 0 "aeo-$N-$c" >/dev/null 2>&1; podman rm -f "aeo-$N-$c" >/dev/null 2>&1; done
     podman rmi -f "localhost/aeo-wl-$N-df:latest" "localhost/aeo-wl-$N-ep:latest" >/dev/null 2>&1
     cd /; rm -rf "$WORK"
 }
@@ -189,9 +189,14 @@ podman container exists "aeo-$N-df" && fail "the container is gone" || pass "the
 [ ! -e "$WORK/wroot/$N-df.spec" ] && [ ! -e "$WORK/wroot/$N-df.ctx" ] && [ ! -e "$WORK/wroot/$N-df.state" ] \
     && pass "the declaration and build files are gone" || fail "declaration or build files remain: $(ls "$WORK/wroot")"
 [ ! -e "$WORK/droot/$N-df" ] && pass "what was delivered for it is gone" || fail "what was delivered for it remains"
+podman image exists "localhost/aeo-wl-$N-df:latest" && fail "the image built from the declaration is gone" || pass "the image built from the declaration is gone"
 want "$(cat "$WORK/audit.log")" "workload-remove" "the removal is audited"
 rep="$(post "status $TOK $N-df")"
 wantno "$rep" " up" "status no longer says up"
+rep="$(post "present $TOK $N-df")"
+want "$rep" " absent" "present says the container is absent"
+rep="$(post "present $TOK $N-ep")"
+want "$rep" " present" "and present for one that is still there"
 
 echo "== 7. with no declaration, delegate starts the old stand-in"
 rep="$(post "delegate $TOK $N-standin")"
@@ -205,6 +210,8 @@ else
     got="$(podman inspect -f '{{.Config.Cmd}} {{.Config.Entrypoint}}' "aeo-$N-standin" 2>&1)"
     want "$got" "aeo-agent" "what runs is the stand-in (an agent in the stock image)"
 fi
+# the stand-in is not the agent's to remove by declaration; stop it the way
+# podman 3 and 4 both accept
 post "undelegate $TOK $N-standin" >/dev/null
 post "undelegate $TOK $N-ep" >/dev/null
 post "undelegate $TOK $N-exits" >/dev/null

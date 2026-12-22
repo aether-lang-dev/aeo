@@ -1654,12 +1654,18 @@ pf_rules_for(vm: string) -> string {
             }
         }
     }
-    // deny-default catch-all (after the passes)
+    // deny-default catch-all, BEFORE the passes. pf is LAST-MATCH: a rule
+    // without `quick` is overridden by any later rule that also matches. The
+    // block used to come last, so it overrode every pass above it and the
+    // whitelist let nothing through (found on FreeBSD 15.1: the 6379 pass
+    // counted 0 packets, the block 11). Not `quick` on the passes: each VM
+    // has its own anchor, and a quick pass in one would cut short another
+    // VM's block of the same flow.
     block = "block in proto tcp to $${vm}\nblock out proto tcp from $${vm}"
     if string_length(rules) == 0 {
         return block
     }
-    return "${rules}\n${block}"
+    return "${block}\n${rules}"
 }
 // one pf pass line for a single netpolicy entry (or "" for DENY-ALL markers).
 _pf_rule_of(vm: string, entry: string) -> string {

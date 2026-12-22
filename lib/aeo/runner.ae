@@ -1019,6 +1019,55 @@ _deliver_agent(nm: string, k: string, base: string, tok: string) -> string {
     return ""
 }
 
+// Teardown's question: is the node still there? For a container a guest's
+// agent started, ask that agent whether its engine still has the container.
+// `status` would not do: once the declaration is forgotten it says "not up"
+// even when the container was never removed (found on a bhyve guest, where
+// teardown reported "gone" for two containers that were still running).
+_still_there(nm: string, k: string) -> int {
+    if k == "container" {
+        h = compose.get_host(nm)
+        if string_length(h) > 0 {
+            hk = compose.get_kind(h)
+            ag = 0
+            if hk == "proxmox_vm" { ag = 1 }
+            if _agent_path_on() == 1 {
+                if hk == "kvm" || hk == "bhyve" { ag = 1 }
+            }
+            if ag == 1 {
+                base = _agent_base(h)
+                if string_length(base) == 0 {
+                    return 0                 // no guest address: the guest is not running
+                }
+                tok = _agent_token(h)
+                if string_length(tok) == 0 {
+                    if hk == "proxmox_vm" { tok = "aeo-dev-token" }
+                }
+                return driver_vm.agent_present_at(base, nm, tok)
+            }
+        }
+    }
+    return driver_probe(nm, k, "")
+}
+
+// A nested node gets ONLY what lib/workload carries. Anything else declared
+// on it would be dropped without a word, and a node that asked for a cap or
+// a digest check would run without it. So it is refused, by name.
+_workload_uncarried(nm: string) -> string {
+    out = ""
+    if string_length(compose.get_command(nm)) > 0 { out = "${out} command()" }
+    if string_length(compose.get_exec_entrypoint(nm)) > 0 { out = "${out} exec_entrypoint()" }
+    if string_length(compose.get_containerfile(nm)) > 0 { out = "${out} containerfile()" }
+    if string_length(compose.get_attest(nm)) > 0 { out = "${out} attest()" }
+    if string_length(compose.get_rctl(nm)) > 0 { out = "${out} limit{}" }
+    if string_length(compose.get_constraints(nm)) > 0 { out = "${out} constrain{}" }
+    if string_length(compose.get_netpolicy(nm)) > 0 { out = "${out} constrain{}:network" }
+    if string_length(compose.get_syscall_policy(nm)) > 0 { out = "${out} deny_syscalls()" }
+    if string_length(compose.get_publish(nm)) > 0 { out = "${out} publish()" }
+    if string_length(compose.get_shares(nm)) > 0 { out = "${out} share()" }
+    return out
+}
+
 // The address of the resident agent in guest `host`, "" if it has none yet.
 //   proxmox_vm  the guest's LAN address (the PVE guest agent reports it)
 //   bhyve       the guest's ipam address: there is no port forward, the
@@ -1097,8 +1146,9 @@ _workload_send(nm: string, k: string, base: string, tok: string) -> string {
         return "aeo: [${nm}] REFUSED — a container in guest '${compose.get_host(nm)}' has no entrypoint(), dockerfile() or image()"
     }
     if why == "" {
-        if compose.get_containerfile(nm) != "" {
-            why = "containerfile() is not carried into a guest; use dockerfile() or image()"
+        unc = _workload_uncarried(nm)
+        if string_length(unc) > 0 {
+            why = "these are declared on it and are not carried into a guest:${unc}. Declare them on the guest VM, or remove them"
         }
     }
     if why != "" {
@@ -1110,7 +1160,11 @@ _workload_send(nm: string, k: string, base: string, tok: string) -> string {
     if err == "" {
         st = deliver.report_state(rep)
         if st != "held" {
-            err = "the agent answered ${st}"
+            if string_length(st) == 0 {
+                err = "the agent gave an empty answer (it does not know the verb)"
+            } else {
+                err = "the agent answered ${st}"
+            }
         }
     }
     if err != "" {
@@ -1314,7 +1368,12 @@ driver_up(nm: string, k: string) -> string {
                 if wlerr != "" {
                     return wlerr
                 }
-                return driver_vm.agent_delegate_at(abase, host, nm, tok)
+                // FIRE and return, as for proxmox: the engine polls readiness
+                // through driver_probe (the agent's `status`) inside the node's
+                // own window. The blocking form polled for ~10 minutes on its
+                // own: a node whose health never passed held `aeo up` for 656 s
+                // after its 120 s window had expired (found on real KVM).
+                return driver_vm.agent_delegate_fire(abase, host, nm, tok)
             }
             // the host VM's ipam-resolved IP (same binding bhyve_up used) — so
             // the container path ssh's to the right guest, not a hardcoded .50.
@@ -2557,7 +2616,7 @@ _await_level_gone(halted: ptr) {
                         gone = 1
                     }
                 } else {
-                    if driver_probe(nm, compose.get_kind(nm), "") == 0 {
+                    if _still_there(nm, compose.get_kind(nm)) == 0 {
                         gone = 1
                     }
                 }

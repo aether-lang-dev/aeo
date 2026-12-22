@@ -558,6 +558,14 @@ _wl_forget(node: string) {
     _ = fs.unlink("${r}/${node}.state")
     _ = fs.unlink("${r}/${node}.log")
     _r1 = fs.remove_tree("${r}/${node}.ctx")
+    // the image built from the declaration goes with it (absent for an
+    // image() node: the error is not interesting)
+    iv = list_new()
+    list_add(iv, "rmi")
+    list_add(iv, "-f")
+    list_add(iv, "localhost/aeo-wl-${node}:latest")
+    io, ist, ie = run_capture("podman", iv, null)
+    list_free(iv)
     _audit_deliver(node, "workload-remove", "declaration and build files removed at undelegate")
 }
 
@@ -942,6 +950,19 @@ _dispatch_verb(me: string, token: string, line: string, was_sealed: int) -> stri
             dl = "none"
         }
         return protocol.encode_report(token, node, dl)
+    }
+    if v == "present" {
+        // Is the child's container still in this guest's engine, in any
+        // state? The parent's teardown asks this, not `status`: a node whose
+        // declaration is forgotten is "not up" whether or not its container
+        // was actually removed.
+        pst = "absent"
+        if deliver.name_ok(node) == 1 {
+            if _child_exists(node) == 1 {
+                pst = "present"
+            }
+        }
+        return protocol.encode_report(token, node, pst)
     }
     if v == "undelegate" {
         // The reverse of `delegate`: stop the child container I started for
@@ -1486,15 +1507,28 @@ _fire_child_async(token: string, child: string) {
 // longer has it afterwards (it was removed, or was never there).
 _child_remove(child: string) -> int {
     av = list_new()
-    list_add(av, "rm")
-    list_add(av, "-f")
-    // no stop grace: the child's PID 1 is an agent that ignores SIGTERM, so
-    // the default grace (10 s) was spent waiting for nothing
+    // stop with no grace (a PID 1 that ignores SIGTERM would use up all 10 s
+    // of the default), THEN remove. Not `rm -f -t 0`: podman 3.4 (Ubuntu
+    // 22.04) has no -t on rm and removed nothing. Found on a bhyve guest.
+    list_add(av, "stop")
     list_add(av, "-t")
     list_add(av, "0")
     list_add(av, "aeo-${child}")
+    out0, status0, err0 = run_capture("podman", av, null)
+    list_free(av)
+    av = list_new()
+    list_add(av, "rm")
+    list_add(av, "-f")
+    list_add(av, "aeo-${child}")
     out, status, err = run_capture("podman", av, null)
     list_free(av)
+    if _child_exists(child) == 1 {
+        return 0
+    }
+    return 1
+}
+
+_child_exists(child: string) -> int {
     cv = list_new()
     list_add(cv, "container")
     list_add(cv, "exists")
@@ -1502,9 +1536,9 @@ _child_remove(child: string) -> int {
     out2, st2, err2 = run_capture("podman", cv, null)
     list_free(cv)
     if st2 == 0 {
-        return 0
+        return 1
     }
-    return 1
+    return 0
 }
 
 _delivered_mount(child: string) -> string {

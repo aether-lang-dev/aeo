@@ -48,6 +48,25 @@ main() {
             }
         }
 
+        spec.describe("pf is last-match: the deny-default must come FIRST") {
+            spec.it("db_vm: both block lines precede its pass line") callback {
+                r = pf_rules_for("db_vm")
+                p1 = string.index_of(r, "pass in proto tcp from $python_vm to $db_vm port 6379")
+                spec.expect_int(string.index_of(r, "block in proto tcp to $db_vm") < p1).to_be_truthy(
+                    "a block after a pass overrides it: the whitelist would let nothing through")
+                spec.expect_int(string.index_of(r, "block out proto tcp from $db_vm") < p1).to_be_truthy()
+            }
+            spec.it("python_vm: its blocks precede every pass, and no pass is quick") callback {
+                r = pf_rules_for("python_vm")
+                firstpass = string.index_of(r, "pass ")
+                spec.expect_int(firstpass > 0).to_be_truthy()
+                spec.expect_int(string.index_of(r, "block in proto tcp to $python_vm") < firstpass).to_be_truthy()
+                spec.expect_int(string.index_of(r, "block out proto tcp from $python_vm") < firstpass).to_be_truthy()
+                spec.expect_int(_absent(r, "quick")).to_be_truthy(
+                    "each VM has its own anchor; a quick pass would skip another VM's block of the same flow")
+            }
+        }
+
         spec.describe("python_vm: may reach redis + accept 8080, nothing else") {
             spec.it("passes OUT to db_vm:6379") callback {
                 spec.expect_int(_has(pf_rules_for("python_vm"),

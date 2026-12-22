@@ -923,6 +923,67 @@ engine fetches, or baking into the guest image.
           OPEN: the kvm halt is still a kill, with no guest shutdown first;
           a failed partial teardown prints "rejected undelegate" and then
           reports ok.
+        FROM THE SECOND bhyve RUN (bc7dbe2, 2026-12-22): the declared
+        workload ran for real on GhostBSD: db is redis:alpine, app is the
+        /add image, REDIS_HOST resolved to db_vm's address, the delivery
+        arrived, agents were dialled at their ipam addresses with no
+        forwarder, up in 65 s. Found there:
+        - P1, SECURITY, FIXED IN TEXT, NOT RE-RUN: compose.pf_rules_for
+          wrote the passes and then the catch-all block. pf is last-match,
+          so the block won and the whitelist let nothing through (pass
+          counter 0, block 11; /add failed until `quick` was added by
+          hand). The blocks now come first. No `quick`: each VM has its own
+          anchor and a quick pass would skip another VM's block. How the
+          2026-07-05 "whitelist bites" proof passed with the old text is
+          not known; AGENTS.md's status row now says in doubt.
+        - P2, SECURITY, OPEN: deny_egress()/egress() do not stop a bhyve
+          guest reaching the internet (both guests reached 1.1.1.1:53).
+          The rule is `block out … from $vm`; a guest's packets arrive `in`
+          on the bridge member and leave the uplink NATed. Guest-to-guest
+          blocking works. Not fixed blind: an `in … from $vm` block in each
+          VM's own anchor interacts with the other VM's passes by anchor
+          order (last-match again), and blocking toward the guest would
+          cut the host's own path to its agent and ssh. The sound shape is
+          for aeo to compute the allowed flows (A's egress AND B's ingress)
+          and write ONE ruleset, default-deny for every managed guest, with
+          an explicit pass for the host's orchestration ports. Also: the
+          rules are `proto tcp` only, so UDP and ICMP are not policed at
+          all. Needs the FreeBSD box to build against.
+        - FIXED, not re-run on podman 3: the agent removed a child with
+          `podman rm -f -t 0`; podman 3.4.4 (Ubuntu 22.04) has no -t on rm,
+          so both containers stayed. Now `stop -t 0` then `rm -f`.
+        - FIXED: a failed undelegate printed the agent's reply, token
+          included, on the console.
+        - FIXED, agent half proven on loopback: teardown said "gone" for
+          containers that were still there (it asked `status`, which says
+          not-up once the declaration is forgotten). New verb `present`;
+          teardown asks that, and silence counts as present.
+        - FIXED (refusal): a nested node that declares something not
+          carried into a guest (command, exec_entrypoint, containerfile,
+          attest, limit, constrain, deny_syscalls, publish, share) is
+          REFUSED on the agent route, naming them. expose() is not refused:
+          the node is on the guest's network, so the port is reachable.
+          The ssh route still drops them silently.
+        FROM THE SECOND KVM RUN (bc7dbe2, cachyos; REPLY case A round 2):
+        the declared workload runs in a real KVM guest (built in the guest
+        from the inline dockerfile, env intact, health gates up, 44 s); an
+        exiting image fails the node; down leaves nothing and the audit
+        entries survive the hard halt (the sync); an old agent is REFUSED;
+        AEO_AGENT_STANDIN=1 warns and runs the stand-in. FIXED after it,
+        not re-run on a VM: a node whose health never passes held `aeo up`
+        for 656 s (kvm/bhyve now fire the delegate and let the engine poll
+        inside the node's window, as proxmox does; the cost is that an
+        exiting image is seen at the window, not in 17 s); undelegate left
+        the built image in the guest; the refusal for an empty answer read
+        "the agent answered .".
+        - OPEN: workloads live in the agent's systemd cgroup, so restarting
+          the agent kills them (the unit wants KillMode=process).
+        - C1 placement, M6-ae's advice, NOT written: golden image holds
+          podman, the agent's unit and the directory layout; NEVER the
+          token or node name (a clone would share one secret) and not the
+          binary (it would drift from the runner). bhyve_up writes the
+          binary and a 0600 env file into the disk before each boot, where
+          _apply_static_ip already mounts it for netplan.
         - containerfile() on a nested node is silently ignored; dockerfile()
           on the ssh route builds IN THE GUEST; on the agent path nothing
           is built at all (C3).

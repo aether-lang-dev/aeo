@@ -41,8 +41,8 @@ Aether around the declarations; no YAML, ever.
 ## Status (honest, ae 0.645.0)
 
 Working, with a **live-proven containment story** AND a **live-proven resident-agent
-story** (see the aeo-agent note below). Of six containment axes, **all six are
-live-proven on real hardware** (a rootless Fedora-atomic "Bazzite" box for Linux, a
+story** (see the aeo-agent note below). Of six containment axes, **five are
+live-proven on real hardware and the sixth (pf) is in doubt, see its row** (a rootless Fedora-atomic "Bazzite" box for Linux, a
 GhostBSD box for FreeBSD, plus macOS via Docker Desktop):
 
 | Axis | State |
@@ -52,7 +52,7 @@ GhostBSD box for FreeBSD, plus macOS via Docker Desktop):
 | Audit trail (tamper-evident hash chain) | ✅ live — an edited log is caught by `aeo audit` |
 | FreeBSD jail boundary | ✅ live on GhostBSD |
 | rctl resource caps | ✅ live on GhostBSD |
-| pf inter-VM network delivery | ✅ live on FreeBSD 14.3 — deny-default + whitelist bites (whitelisted flow completes, non-whitelisted blocked). The old "red axis / if_bridge bug" was a MIS-ATTRIBUTION: GhostBSD's default-enabled `ipfw` was dropping the bridged packet, not pf. Fix = keep ipfw off the guest bridge path (`docs/research/bhyve-networking-journey.md`). |
+| pf inter-VM network delivery | ⚠️ **IN DOUBT since 2026-12-22.** A run on FreeBSD 15.1 found the GENERATED rules did not whitelist (the catch-all `block` came after the passes; pf is last-match, so it overrode them), and that `deny_egress()` on a bhyve guest does NOT stop it reaching the internet (the rule blocks `out from $vm`; a guest's packets arrive `in` on the bridge and leave NATed). Rule order is fixed (block first), not yet re-run. Internet egress is OPEN. Guest-to-guest blocking was seen to work. How the earlier proof passed is not known. Earlier claim: live on FreeBSD 14.3 — deny-default + whitelist bites (whitelisted flow completes, non-whitelisted blocked). The old "red axis / if_bridge bug" was a MIS-ATTRIBUTION: GhostBSD's default-enabled `ipfw` was dropping the bridged packet, not pf. Fix = keep ipfw off the guest bridge path (`docs/research/bhyve-networking-journey.md`). |
 
 Drivers all exist and the Linux ones (`containers`/`lxc`/`kvm`) are live-proven
 end-to-end via `aeo up` on Bazzite. The front-door, the actor runtime, the compose
