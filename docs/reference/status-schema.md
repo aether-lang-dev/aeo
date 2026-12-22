@@ -67,7 +67,7 @@ having to handle missing ones).
 | `ip` | resolved address, when known |
 | `caps` | resource limits from `limit{}` (e.g. `memoryuse=128m, maxproc=32`) |
 | `netpolicy` | the raw declared network policy string |
-| `grants` | Capsicum fd grants from `constrain{}` |
+| `grants` | the fd grants DECLARED in `constrain{}`. Declared only: aeo passes none to a FreeBSD node today (a bhyve process runs in its own Capsicum sandbox) |
 | `attestation` | `attested` \| `unpinned` \| `unattestable` (see below) |
 | `attest_digest` | the pinned digest, or `""` |
 | `security` | the per-property posture object (below) |

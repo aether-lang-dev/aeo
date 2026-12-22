@@ -1089,8 +1089,22 @@ engine fetches, or baking into the guest image.
           CHECKED 2026-12-22, it OVERCLAIMS. bhyve is in capability mode
           with per-fd rights (procstat -s `C`, -f -C), but that is bhyve's
           own sandbox; aeo passes no grant (the example names tap2, the
-          bhyve held tap3). The status line is a fixed string
-          (runner.ae:3393).
+          bhyve held tap3). FIXED IN WORDING ONLY: status now says
+          "bhyve's own Capsicum sandbox; the declared grants are NOT
+          passed to it" (other FreeBSD kinds: "declared only"). OPEN, for
+          Paul: nothing enforces grant_fd() on FreeBSD, yet strict() still
+          lets such a node start (the wording avoids the "no" prefix that
+          strict refuses on, so as not to change behaviour unasked).
+        - The runner waited the whole window after the agent had said
+          failed:* (run 2a: 2 s vs about 2 min). FIXED: the level poller
+          asks the agent each tick and stops with the reason; the outcome
+          is now "failed", not "timeout". NOT RUN (needs a guest).
+        - PROVEN on GhostBSD at f1a0759 (M6-ae, a5b1ff3): all three ways
+          in. Provisioning phase: deferred then loaded, checks pass under
+          the policy, a failed bring-up never loads it, strict()+suspend()
+          refused. Golden: absent image fails with the reason; present
+          image up in 30 s with no pull. Push: 129 MiB + 54 MiB archives,
+          about 11 MiB/s over the bridge, loaded, removed, /add works.
         - aeo leaves /etc/pf.anchors/aeo-<vm> files after down.
         - the policy text does not say the host can reach every port.
         THREE WAYS IN, ALL SUPPORTED (Paul, 2026-12-22: "We should support

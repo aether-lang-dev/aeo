@@ -77,8 +77,17 @@ and a public base image; `push_image()` for the proprietary app image;
 
 ## What is proven
 
-2026-12-22. Push: the agent half and the local route on linux x86_64 with
-podman 4.3.1 (`test/workload-live.sh` sections 9 to 11); the runner sending an
-archive to a guest's agent has not run on a VM. Golden: the clear failure is
-proven against a real agent on loopback (section 10), not in a guest. The
-provisioning phase is written and has not run at all: it needs FreeBSD.
+2026-12-22, aeo f1a0759, a GhostBSD host (FreeBSD 15.1) with two bhyve Linux
+guests running podman 3.4.4: all three, each under the generated pf policy.
+
+- **Provisioning phase:** both guests deferred, redis pulled, both policies
+  loaded once the tree was up; the service answered, a third guest and the
+  internet were blocked. A bring-up that failed never loaded the policy.
+  `strict()` with `suspend()` was refused before anything started.
+- **Golden:** with the image absent the node failed with the reason above; with
+  it present the node was up in 30 s and nothing was pulled.
+- **Push:** archives of 129 MiB and 54 MiB went down at about 11 MiB/s, were
+  loaded and removed, and the service answered with no pull.
+
+Not yet run: the runner stopping as soon as the agent reports a failure (in
+that run it waited out the window, about two minutes; fixed since).

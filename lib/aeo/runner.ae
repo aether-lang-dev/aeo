@@ -187,6 +187,26 @@ _await_level(booted: ptr, min_secs: int) -> int {
                 }
                 if promoted == 0 {
                     allup = 0
+                    // A node a guest's agent started: the agent KNOWS when it
+                    // has failed (its image is absent, its build failed, its
+                    // container exited). Stop then, with the reason, instead
+                    // of waiting out a window that cannot end any other way.
+                    if st == STATE_BOOTING() {
+                        ak = compose.get_kind(bn)
+                        if _on_agent_route(bn, ak) == 1 {
+                            abase = _agent_base(compose.get_host(bn))
+                            if string_length(abase) > 0 {
+                                asaid = driver_vm.agent_state_at(abase, bn, _agent_route_token(bn))
+                                if string_index_of(asaid, "failed") == 0 {
+                                    awhy = _agent_failure_text(asaid)
+                                    println("aeo: [${bn}] NOT UP — the guest's agent reports it FAILED: ${awhy}")
+                                    run_report.node_outcome(bn, "failed", "the guest's agent reports the node failed: ${awhy}")
+                                    set_state(bn, STATE_FAILED())
+                                    return 0
+                                }
+                            }
+                        }
+                    }
                 }
             }
             i = i + 1
@@ -3143,7 +3163,7 @@ _status_detail(nm: string, k: string) {
     }
     grants = compose.get_constraints(nm)
     if grants != "" {
-        println("      grant: ${grants}")        // Capsicum fd grants
+        println("      grant: ${grants}")        // DECLARED fd grants (not passed to anything yet)
     }
     snaps = snapshot.list_snaps(nm, k, compose.get_dataset(nm))
     if snaps != "" {
@@ -3390,7 +3410,16 @@ _secp_capdrop(nm: string) -> string {
         if np == "" { decl = "(from deny_syscalls)" }
     }
     if _sec_bsd() == 1 {
-        return "${_oneline(decl)}|yes|capsicum fd grants|not probed"
+        // HONEST: aeo passes no descriptor grants to anything on FreeBSD today.
+        // A bhyve process IS in capability mode, but that is bhyve's own
+        // sandbox with the descriptors vm-bhyve gave it (measured on GhostBSD,
+        // 2026-12-22: the example declared tap2, the process held tap3).
+        // Worded so it does not begin "no": strict() reads that prefix, and
+        // whether strict should refuse this is a decision not yet made.
+        if compose.get_kind(nm) == "bhyve" {
+            return "${_oneline(decl)}|yes|bhyve's own Capsicum sandbox; the declared grants are NOT passed to it|not probed"
+        }
+        return "${_oneline(decl)}|yes|declared only; aeo passes no fd grants on FreeBSD|not probed"
     }
     return "${_oneline(decl)}|yes|--cap-drop ALL --security-opt no-new-privileges|not probed"
 }
