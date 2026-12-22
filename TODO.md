@@ -1036,7 +1036,20 @@ engine fetches, or baking into the guest image.
         - with an OLD agent in a running guest, teardown gets no answer to
           `present` and reports the never-started stand-in as lingering.
         PF FOR A bhyve GUEST, REWRITTEN 2026-12-22 (Paul's go-ahead came
-        through M6-ae's session), TEXT ONLY, NOT RUN ON FreeBSD:
+        through M6-ae's session). RUN ON GhostBSD the same day (REPLY "pf
+        change (69e1a35)"): pfctl -nf accepts the text; the host keeps
+        9450/22 with one anchor loaded; /add 2+3=5 and 40+2=42; a
+        stranger guest is blocked from db on TCP, UDP and ICMP (counters
+        rise); both guests are blocked from 1.1.1.1 on TCP 443, UDP 53,
+        ICMP and their resolver; python's 8080 answers the host and is
+        blocked from db; ICMP db<->python blocked both ways; the same with
+        the anchors loaded in the opposite order (pf reads aeo/* children
+        in NAME order whatever the load order); up/status/down pass and
+        the ruleset ends byte-identical (anchor files stay on disk).
+        It held only because podman and the images were put in the guests
+        first: the anchor loads in driver_up (runner.ae:1311), before
+        bhyve_up's first boot, so a policed guest's cloud-init apt, image
+        pull and FROM pull all fail. The rule text below, as written:
         compose.pf_rules_for now writes, for a bhyve guest X:
           block in from $X / block in to $X      (every protocol)
           pass out to $X                         (the host's path, with state)

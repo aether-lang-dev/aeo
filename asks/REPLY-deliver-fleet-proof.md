@@ -1085,3 +1085,183 @@ limit_maxproc(32) }`).
 Clean-up: no VM, unit, qemu, port or seed of mine is left, `run.qcow2` is
 deleted, and so is the ae-x64 build dir. The kept images, agents and
 compositions are in `~/aether-lab/aeo-deliver-proof/` on cachyos.
+
+## pf change (69e1a35)
+
+ghostbsd, 2026-12-22, aeo `69e1a35`. The guest agent was rebuilt there on
+ae-x64 and baked in by hand, as before (C1). The run used
+`examples/silly_addition_bhyve_podman_deliver.ae`, unchanged, plus a third
+guest `dlv_probe_vm` (.233) with no policy. Before any policy:
+- podman was installed in all three guests;
+- redis:alpine was pulled in db_vm;
+- the silly-add image was built in python_vm.
+
+The bridge sysctls were rechecked first, and they are as measured:
+`pfil_member=1`, `pfil_bridge=0`, `pfil_local_phys=0`, `pfil_onlyip=1`.
+
+**Safeguards.**
+- BE `aeo-pf-pre` was taken first.
+- Before every load, a nohup'd timer was armed to flush only
+  `aeo/dlv_db_vm`, `aeo/dlv_python_vm` and `aeo/dlv_diag`. It ran 180 s
+  for step 1, 420 s around `aeo up`, and 240 s for the reload.
+- After each load: the guests' agents and ssh were checked, and a fresh
+  ssh from the Mac to ghostbsd itself was made. Only then was the timer
+  disarmed. It never had to fire.
+- The main ruleset was baselined (`pfctl -sr`/`-sn` md5, `-a aeo -s
+  Anchors`, `ls /etc/pf.anchors`) and never written.
+
+### Step 0: the generated text and `pfctl -nf`
+
+The text came from a scratch program calling `compose.pf_rules_for` and
+`pf.resolve` with the example's two `constrain{}` blocks and ipam .231 and
+.232. It is byte-identical to the `/etc/pf.anchors/aeo-dlv_*` files that
+`aeo up` later wrote (`diff` empty).
+```
+### aeo-dlv_db_vm
+block in from 172.16.0.231
+block in to 172.16.0.231
+pass out to 172.16.0.231
+pass in proto tcp from 172.16.0.232 to 172.16.0.231 port 6379
+### aeo-dlv_python_vm
+block in from 172.16.0.232
+block in to 172.16.0.232
+pass out to 172.16.0.232
+pass in proto tcp from 172.16.0.232 to 172.16.0.231 port 6379
+pass in proto tcp to 172.16.0.232 port 8080
+block in proto tcp from 172.16.0.231 to 172.16.0.232 port 8080
+```
+`pfctl -nvf` accepts both files (exit 0). The bare `block in from <addr>`
+and `pass out to <addr>` are fine:
+```
+== pfctl -nvf db.pf
+block drop in inet from 172.16.0.231 to any
+block drop in inet from any to 172.16.0.231
+pass out inet from any to 172.16.0.231 flags S/SA keep state
+pass in inet proto tcp from 172.16.0.232 to 172.16.0.231 port = 6379 flags S/SA keep state
+rc=0
+== pfctl -nvf py.pf
+block drop in inet from 172.16.0.232 to any
+block drop in inet from any to 172.16.0.232
+pass in inet proto tcp from 172.16.0.232 to 172.16.0.231 port = 6379 flags S/SA keep state
+pass in inet proto tcp from any to 172.16.0.232 port = http-alt flags S/SA keep state
+pass out inet from any to 172.16.0.232 flags S/SA keep state
+block drop in inet proto tcp from 172.16.0.231 to 172.16.0.232 port = http-alt
+rc=0
+```
+pfctl's optimizer printed python's `pass out` after the `pass in`s. Rules
+of opposite direction never compete, so the verdicts are the same.
+
+### Step 1: db_vm's anchor alone, guest up
+
+```
+armed 7076 for 180 s
+(pfctl -a aeo/dlv_db_vm -f db.pf: loaded, 4 rules)
+--- host -> db
+ok <- 9450/health
+ssh22-ok
+db-egress-443-BLOCKED
+--- Mac -> ghostbsd (fresh connection)
+host-ssh-ok
+```
+The host path survives, and the guest's own egress is already cut.
+
+### Results
+
+The run was `aeo up` (both anchors loaded by aeo BEFORE start, db first),
+then the tests. The tests were repeated after flushing both anchors and
+reloading aeo's own files python first, then db.
+
+| | aeo's order | reversed load |
+|---|---|---|
+| (1) host `/add/2/3`, `/add/40/2` | **5, 42** | **5, 42** |
+| (2) probe .233 → db: TCP 6379 / UDP 6379 / ICMP | **all BLOCKED** | **all BLOCKED** |
+| (3) db and python → 1.1.1.1: TCP 443 / UDP 53 / ICMP / their resolver | **all BLOCKED**, both guests | **all BLOCKED** |
+| (7) python :8080 from host / from db / from probe | **200 / BLOCKED / open** | same |
+| ICMP db ↔ python, both ways | BLOCKED | BLOCKED |
+
+On the probe's open :8080: `ingress(8080)` means anyone, and the probe has
+no policy, so that is the declared behaviour.
+
+The counters moved as they should. In aeo's order, before and after the
+tests:
+- db `block drop in from .231`: 23 → 97 (its own egress; the 23 came
+  before any test: its resolver and NTP);
+- db `block drop in to .231`: 0 → 5. That is the probe's TCP SYN plus
+  retries, and its ICMP. A separate UDP test took it from 5 to 8 for three
+  datagrams, and tcpdump inside db saw none of them;
+- python's `pass in … from .232 to .231 port 6379`: 20 → 80 packets;
+- python's `block drop in from .231 to .232 port 8080`: 0 → 3;
+- python's `pass in … to .232 port 8080`: 0 → 6 (the probe's connection;
+  the host's curl rides `pass out to .232`).
+
+In both load orders, db's copy of the 6379 pass shows 0 packets, and
+python's copy counts them all. pf evaluates the children of `aeo/*` in
+name order, so `aeo/dlv_python_vm` always comes last: the load order does
+not change the evaluation order. That both copies say the same thing is
+what makes the name order harmless. The reversed load is a real test of
+reload, but not of a different evaluation order: that would need anchor
+names that sort the other way.
+
+(4) **up, status and down: PASS.**
+- `up ok`.
+- `aeo status` reports netpolicy `applied=pf anchor aeo/dlv_db_vm (4 rules
+  loaded, pf enabled)` and `aeo/dlv_python_vm (6 rules …)`.
+- `down ok` in 3.2 s, with `app` and `db` `gone`.
+
+(5) **The ruleset and anchors are as found: PASS**, with one caveat.
+- `pfctl -sr`/`-sn` are byte-identical to the baseline, and `-a aeo -s
+  Anchors` is identical (my two anchors are gone).
+- The caveat: aeo leaves `/etc/pf.anchors/aeo-dlv_db_vm` and
+  `aeo-dlv_python_vm` on disk after `down` (known: `pf.flush` does not
+  delete the file). I removed them.
+
+(6) Reversed load: the table above.
+
+### What broke, and where the policy goes on
+
+The policy is loaded in `driver_up` (lib/aeo/runner.ae:1311,
+`_preload_netpolicy`). That is BEFORE `bhyve_up` provisions or starts the
+guest, and so before everything the guest needs from outside:
+- a cold-path first boot's cloud-init `packages: podman` (apt);
+- the agent's `podman pull` of an `image()` at `delegate`;
+- any `dockerfile()` `FROM` pull.
+
+All of that is now blocked for a policed guest: no TCP, UDP or ICMP out,
+and not even its resolver (systemd-resolved's upstream). This run passed
+only because I put podman, redis:alpine and the silly-add image in the
+guests first.
+
+The example's "PHASE 1: provision + first boot UNCONSTRAINED, then
+suspend/constrain/start" is not what happens: `suspend()` is a marker, and
+the anchor is loaded before the first start.
+
+So a policed guest needs one of:
+- a golden image holding what it runs;
+- an image pushed to it (deliver() moves files; an image tar the agent
+  `podman load`s is not built);
+- an explicit pre-policy provisioning phase.
+
+Nothing else broke:
+- the host's path to every guest port survived (`pass out to $X` with
+  state);
+- ssh to ghostbsd was never affected;
+- no rule was wrong.
+
+Two smaller notes:
+- `aeo status` says `cap-drop … applied=capsicum fd grants` for the
+  `grant_fd()` lines. I found nothing in aeo that applies them to the bhyve
+  process (round 1), so "applied" may be an overclaim. Worth a look; not
+  tested here.
+- The host still reaches every port of a policed guest (by design: the
+  agent and ssh), and the policy text does not say so.
+
+Cleanup:
+- removed: the three VMs and their datasets, and my anchor files;
+- left as found: the anchors, the main ruleset and `/etc/pf.anchors`;
+- the timer was disarmed, and BE `aeo-pf-pre` was destroyed;
+- the lab dirs were removed;
+- aeo-base, aeo-fbsd, tap0, tap1, the NICs, aeonat and ipfw were not
+  touched.
+
+The run's logs, rule files and test output are in
+`~/Mini3/claude-scratch/aeo-bhyve-deliver/pf/`.
