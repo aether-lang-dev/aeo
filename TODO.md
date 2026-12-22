@@ -843,22 +843,54 @@ engine fetches, or baking into the guest image.
           - runner: sends the declaration before every delegate and
             REFUSES the node if the agent does not take it (an old agent
             would run the stand-in). AEO_AGENT_STANDIN=1 accepts the
-            stand-in on purpose, with a warning and an audit entry. This
-            half compiles and has NEVER run: it needs a VM.
+            stand-in on purpose, with a warning and an audit entry.
+            RUN 2026-12-22 on GhostBSD bhyve (REPLY "Case B: declared
+            workload"): db ran redis:alpine (pulled by the agent), app
+            ran the /add image with REDIS_HOST=db_vm's ipam address, health
+            gated status, the delivered app.py was there read-only with
+            the right sha256. The host reaches app at the guest's address
+            (--network host). Found there, OPEN:
+            - P1 pf_rules_for emits `pass` without `quick` before the
+              catch-all block: pf's last match drops every whitelisted
+              cross-VM flow (app -> redis), so /add said `err`. With
+              `quick` added by hand: 2+3=5, 40+2=42, cached in redis.
+            - P2 deny_egress()/egress() do not stop internet egress: the
+              block is `out from $vm`, but guest packets enter `in` on the
+              bridge and leave the uplink NATed.
+            - D1 `podman rm -f -t 0` (the B4 fix) fails on podman 3.4.4
+              (jammy): no `-t`. undelegate removes the files and the
+              declaration but not the container.
+            - D2 a failed undelegate prints the agent's token on stdout
+              (driver_vm agent_undelegate_at puts the raw report in the
+              error); the run report withholds it.
+            - D3 "gone (verified …)" comes from agent `status`, which says
+              not-up once the declaration is forgotten, container or not.
+            - D4 workloads live in the agent unit's cgroup: restarting the
+              agent stops them; the C1 unit wants KillMode=process.
           NOT carried to a nested node, on this route or the ssh one:
-          limit{}, constrain{}, attest(), publish(), share(), expose().
+          limit{}, constrain{}, attest(), publish(), share(), expose(),
+          and command()/exec_entrypoint() (neither route has a field).
+          In the bhyve examples only expose() is dropped; --network host
+          happens to make the port reachable anyway.
           Nothing refuses them: a nested node that declares a cap runs
           without it. That is the next honest gap.
           A private IMAGE still has to be pulled by the guest's podman:
           deliver() moves files, not images. Pushing an image (a saved
           tar, loaded by the agent) is not built.
-        - C2, WRITTEN, never run: the runner dials a bhyve guest's agent at
+        - C2, PROVEN on GhostBSD 2026-12-22, no forwarder: the runner
+          dials a bhyve guest's agent at
           the guest's ipam address (port 9450, or AEO_AGENT_PORT_<vm>), for
           up, status, health and undelegate. kvm keeps its 127.0.0.1
           forward.
         - C1, OPEN: bhyve_up plants no agent in the guest (only kvm builds
           a seed). M6-ae put one in the disk by hand. The natural home is
           the golden image recipe, since a clone does not re-run cloud-init.
+          Case B's view (REPLY): the recipe for what is the same in every
+          guest (podman, the unit, KillMode=process); NOT the token or
+          node name (one secret shared by every clone) and not the binary
+          (it drifts from the runner). bhyve_up should write the binary
+          and a 0600 env file into the disk before each boot, where
+          `_apply_static_ip` already mounts it.
         - FIXED after the cachyos re-run: the agent runs sync(1) before it
           answers undelegate and after it places a file. The runner kills
           qemu about 10 ms after undelegate answers, and the removal and

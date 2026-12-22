@@ -624,3 +624,179 @@ Clean-up: no VM, unit, qemu, port or seed of mine is left. `run.qcow2` is
 deleted; the Debian image, `base-podman.qcow2`, both agents and the seeds
 are kept in `~/aether-lab/aeo-deliver-proof/` on cachyos. The ae-x64 build
 dir is deleted.
+
+## Case B: declared workload (bc7dbe2)
+
+ghostbsd again (FreeBSD 15.1, vm-bhyve, pf), 2026-12-22, aeo `bc7dbe2`. The
+composition is `examples/silly_addition_bhyve_podman_deliver.ae` as
+committed in 92594ea, unchanged.
+
+The run differs from the first case B run in four ways:
+- The guest agent was rebuilt at bc7dbe2 on ae-x64 (glibc 2.35).
+- The agent was still baked into each jammy disk by hand (C1 is not
+  written), as a systemd unit with `HOME=/root`.
+- There is no forwarder and no `AEO_AGENT_PORT_*`: the runner dialled each
+  guest at its ipam address, port 9450.
+- In the python guest, `podman build` made
+  `localhost/aeo-examples/silly-add:latest` from `examples/silly_addition_app/`
+  before the run. That pulled python:3-alpine in the guest. It is the
+  prebuilt tag the composition names, and nothing can pull it.
+
+redis:alpine was NOT pre-pulled: the agent pulled it when `db` started.
+Safety and cleanup were as in the first run:
+- a BE (`aeo-deliver-pre2`) and a 60-minute timed flush of my two anchors;
+- afterwards, the VMs and their datasets destroyed, the `aeo-dlv_*` anchor
+  files removed, the timer killed by PID, the BE destroyed, and the lab dirs
+  removed on ghostbsd and ae-x64.
+
+aeo-base, aeo-fbsd, tap0, tap1, the NICs, the switch and ipfw were not
+touched.
+
+### Results
+
+| Check | Result |
+|---|---|
+| `aeo up` | `up ok` in 65 s; both workloads `held`, audited `workload from=image … route=agent` on both sides |
+| db really is redis | PASS: `aeo-db` runs `docker.io/library/redis:alpine` (pulled by the agent in the guest), health `redis-cli ping` |
+| app really is /add | PASS: `aeo-app` runs `localhost/aeo-examples/silly-add:latest`, PID 1 `python /app.py`, `--network host` |
+| REDIS_HOST | PASS: the container's env has `REDIS_HOST=172.16.0.231`, db_vm's ipam address |
+| host curls /add | **FAIL as declared, PASS once pf was corrected** (P1): `err` for every sum. With `quick` added to the same rules: `/add/2/3` 5, `/add/40/2` 42, and redis holds `add:2:3` and `add:40:2` (`GET add:40:2` gives 42) |
+| deliver() | PASS: `/aeo/delivered/app.py` sha256 `38f4e886…` matches, `-r--r--r--`, mount `rw=false`, root in the container cannot write; guest audit `deliver` with the sha256, chain INTACT |
+| `aeo down` | **FAIL in the guests** (D1): the delivered files and the held declaration are removed and audited (`deliver-remove`, `workload-remove`), but both containers are left behind (`Created` after the VMs stop) |
+
+**How the host reaches app.** It uses the python guest's own address:
+`curl http://172.16.0.232:8080/add/2/3`. The agent runs the workload with
+`--network host`, so app's 8080 is the guest's 8080. The guest sits on the
+aeonat bridge at its ipam address, and the host is on that bridge, so no
+publish or forward is involved. `expose(8080)` plays no part (see "Dropped
+declarations").
+
+From the LAN, a guest is behind pf NAT, and nothing makes app reachable
+from there: that would need an `rdr` that aeo does not write.
+
+### What broke (runner, agent, lib changes needed, not made)
+
+- **P1. Every whitelisted cross-VM flow is dropped: the generated pf rules
+  have no `quick`.**
+  - `compose.pf_rules_for` (lib/compose/module.ae 1630-1690) emits the
+    `pass` lines first and then the catch-all
+    `block in proto tcp to $vm` / `block out proto tcp from $vm`.
+  - pf takes the LAST match, so the block wins. `pfctl -sr -v` on
+    `aeo/dlv_db_vm` showed the `pass in … port 6379` rule with 0 packets and
+    the `block drop in … to 172.16.0.231` with 11.
+  - App's redis connection failed, so `/add` answered `err` (app.py turns
+    any exception into `err`, with a 200).
+  - Reloaded by hand into my own two anchors with `pass … quick` (nothing
+    else changed), it works at once, as the table shows.
+  - Change: emit `pass in quick …` / `pass out quick …`, or put the blocks
+    first. spec_pf_rulegen should then assert `quick`.
+  - Host-to-guest 8080 and 9450 worked all along only because the host's
+    packets are `out` on vm-aeonat.
+- **P2. `deny_egress()` and `egress()` do not stop a guest reaching the
+  internet.**
+  - With the declared rules (and with `quick`), both guests opened TCP to
+    1.1.1.1:53: db_vm declares `deny_egress()`, and python_vm allows only
+    `egress("dlv_db_vm", 6379)`.
+  - A guest's packets enter the host `in` on its tap or bridge. The rule
+    `block out … from $vm` sees them only on the way out, and on the uplink
+    the source is already NATed.
+  - Guest to guest IS blocked: db to app:8080 was refused on the far tap.
+  - Change: filter a guest's egress as `block in … from $vm` (on the
+    bridge, before NAT), with the `pass in quick from $vm to $tgt port P`
+    allowances.
+- **D1. `undelegate` cannot remove anything on podman 3.x.**
+  - `_child_remove` (bin/aeo-agent.ae:1487) runs `podman rm -f -t 0`.
+    Ubuntu 22.04's podman 3.4.4 has no `-t` on `rm`; the guest journal
+    shows `Error: unknown shorthand flag: 't' in -t`.
+  - The container stays, and the agent rightly answers `failed`. After the
+    VM stopped, both were `Created`.
+  - The be148f9 fix for B4 works on podman 4 (cachyos) and breaks podman 3.
+  - Change: `podman stop -t 0 aeo-<n>`, then `podman rm -f aeo-<n>`; both
+    exist on 3.x and 4.x.
+- **D2. The runner prints the agent's token** when undelegate fails:
+  ```
+  aeo: [app] down failed: aeo: guest 'dlv_python_vm' agent could not remove 'app': report afc1ff71…25 app failed
+  ```
+  That is the 48-hex token in full, on stdout. The run report withholds it
+  (`report [withheld] app failed`), but the console does not.
+  - `agent_undelegate_at` (lib/driver_vm/module.ae:748) puts the raw reply
+    line in its error.
+  - Change: report only `deliver.report_state(rep)`, never the line.
+- **D3. "gone (verified …)" when it is not gone.** Each container is then
+  reported `gone (verified within without window)`, and the down is
+  `down ok`.
+  - That verification (lib/aeo/runner.ae ~2558) is `driver_probe == 0`,
+    which is the agent's `status`. By then `undelegate` has forgotten the
+    declaration, so status says not up, whether or not the container is
+    still there.
+  - Change: verify with something that sees the container (an agent verb
+    answering "exists"), or trust only a `down` answer from `undelegate`.
+- **D4. The workloads live in the agent's cgroup.**
+  - When the guest shut down, systemd stopping the agent unit sent SIGTERM
+    to the containers' conmon. The python guest then took 90 s to stop:
+    app's PID 1 ignores SIGTERM, and systemd waited out its stop timeout.
+  - So restarting the agent stops every workload it started.
+  - That is my hand-made unit, but C1 will write one. It wants
+    `KillMode=process` (or containers started outside the agent's unit),
+    so the agent can restart under its workloads.
+
+### Dropped declarations
+
+These are the declarations inside a nested `container` in the bhyve
+examples (`silly_addition_bhyve_podman.ae` and `_deliver.ae`):
+`image`, `env`, `health`, `expose`, `depends`, and in `_deliver`, `deliver`.
+
+On the agent path at bc7dbe2:
+- **carried:** `image`, `env` (node names resolved to guest addresses),
+  `health`, `deliver`;
+- **kept by the runner:** `depends`, as ordering;
+- **dropped silently:** `expose()`. `--network host` makes 8080 and 6379
+  reachable on the guest's address anyway, so the examples work, but
+  `expose(8080)` is not what makes them reachable. A host/inner pair
+  (`publish(8081, 8080)`) would silently mean nothing.
+
+Not in the bhyve examples, but dropped on both nested routes (the ssh route
+in `guest_container_up` and the agent route in lib/workload):
+- `command()` and `exec_entrypoint()`: neither route has a field for them;
+- `containerfile()`/`build_context()`: refused on the agent path, ignored
+  on the ssh path;
+- the per-container `constrain{}` pieces (`deny_syscalls()`, `egress_fqdn()`
+  and the netpolicy);
+- `limit{}`, `attest()`, `publish()`, `share()`.
+
+A nested node that declares any of them runs without it, and nothing says
+so.
+
+### Where C1 belongs
+
+The recipe is half right. A golden image is the right home for what is the
+same in every guest:
+- podman;
+- the agent's systemd unit (with `KillMode=process`, D4);
+- the `/var/lib/aeo` layout.
+
+A clone does not re-run cloud-init, so it cannot be left to first boot.
+
+Two things should NOT be baked into a shared golden:
+- **The per-VM identity: `AEO_NODE` and the token.** A golden is cloned for
+  every VM, so a baked token is one secret for all of them, and it outlives
+  any rotation.
+- **The agent binary.** Its protocol moves with aeo: undelegate, workload,
+  sync and the `-t` change all landed today. A binary frozen in a golden
+  drifts from the runner that talks to it, and the old-agent paths (B4,
+  `AEO_AGENT_STANDIN`) exist because of exactly that.
+
+So I would split it:
+- the recipe installs podman and the unit;
+- `bhyve_up` writes the binary plus a 0600 env file (`AEO_NODE`,
+  `AEO_TOKEN`, `HOME` or `AEO_DELIVER_ROOT`) into the disk before each
+  boot, at the place that already does this kind of write:
+  `_apply_static_ip`, which mounts the guest's disk (mdconfig + fuse-ext2)
+  to write netplan.
+
+That is what I did by hand in both rounds, and it works on the cold path
+(no golden) and the clone path alike. It also needs no seed ISO, which
+vm-bhyve's `-C -u` already owns.
+
+kvm could do the same, or keep `build_agent_seed`. Either way the binary
+the guest runs is the one the orchestrator was built with, every boot.
