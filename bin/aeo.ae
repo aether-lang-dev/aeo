@@ -273,6 +273,21 @@ main() {
             exit(1)
         }
 
+        // aeo's own package manifest, when it has one. `ae` finds a manifest by
+        // walking up from the directory it RUNS in (not from the source file),
+        // so the manifest is staged beside run.ae and the build below runs
+        // there. Without it a lib/ module that imports a package dependency
+        // does not resolve. The manifest pins each dependency's tree hash, and
+        // `ae build` refuses a tree that differs. A [patch] path in it must be
+        // absolute: a relative one would be read against the staging dir.
+        has_manifest = _path_exists(string_concat(home, "/aether.toml"))
+        if has_manifest == 1 {
+            if _cp(string_concat(home, "/aether.toml"), string_concat(work, "/aether.toml")) != 0 {
+                _diag("aeo: failed to stage aether.toml from ${home}")
+                exit(1)
+            }
+        }
+
         // --- build ---
         // Build to a `.new` path, then rename onto `bin`. Reason: `ae build -o
         // X` followed by an immediate exec of X fails ETXTBSY (exit 127) —
@@ -281,12 +296,23 @@ main() {
         // never touched. (Found the hard way; see memory.)
         binnew = string_concat(work, "/aeo-run.new")
         bav = list_new()
-        list_add(bav, "build")
-        list_add(bav, string_concat(work, "/run.ae"))
-        list_add(bav, "-o")
-        list_add(bav, binnew)
-        list_add(bav, "--lib")
-        list_add(bav, libdst)
+        bprog = "ae"
+        if has_manifest == 1 {
+            // Same build, run from the staging dir so the manifest is found.
+            // The names are relative because the shell has already moved there.
+            bprog = "/bin/sh"
+            list_add(bav, "-c")
+            list_add(bav, "cd \"$1\" && exec ae build run.ae -o aeo-run.new --lib lib")
+            list_add(bav, "sh")
+            list_add(bav, work)
+        } else {
+            list_add(bav, "build")
+            list_add(bav, string_concat(work, "/run.ae"))
+            list_add(bav, "-o")
+            list_add(bav, binnew)
+            list_add(bav, "--lib")
+            list_add(bav, libdst)
+        }
         // C-compiler fallback: `ae build` needs a C backend and dead-ends ("no C
         // compiler found") on a box with no gcc/cc — which every `aeo up` would
         // hit on a get.sh-installed, compiler-less machine (a newcomer can't run
@@ -294,7 +320,7 @@ main() {
         // hot-install a pinned `zig cc` and point the build at it via AE_CC.
         _ensure_cc()
         _diag("aeo: building composition")
-        bout, bstatus, berr = os.run_capture("ae", bav, null)
+        bout, bstatus, berr = os.run_capture(bprog, bav, null)
         list_free(bav)
         if berr != "" {
             _diag("aeo: build spawn failed: ${berr}")
@@ -735,7 +761,7 @@ _inputs_hash(home: string, compose_path: string) -> string {
     }
     av = list_new()
     list_add(av, "-c")
-    list_add(av, "{ cat \"${compose_path}\"; find \"${home}/lib\" -type f | LC_ALL=C sort | xargs cat; ae --version; } 2>/dev/null | ${tool}")
+    list_add(av, "{ cat \"${compose_path}\"; find \"${home}/lib\" -type f | LC_ALL=C sort | xargs cat; cat \"${home}/aether.toml\"; ae --version; } 2>/dev/null | ${tool}")
     out, status, err = os.run_capture("/bin/sh", av, null)
     list_free(av)
     if err != "" {

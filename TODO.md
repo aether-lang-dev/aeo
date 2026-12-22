@@ -638,6 +638,62 @@ report's sha256 in the audit chain (event `run-report`).
   fails (an earlier note here said 0; that was a misread pipeline status). The
   live script now asserts it.
 
+### Artifact delivery: push, not pull (started 2026-12-22, on the Chromebook)
+
+Paul's position: a private artifact (a proprietary jar, an image archive)
+should be PUSHED down the tree by the orchestrator. An inner node should not
+pull anything non-public from a private registry; that needs egress and a
+credential on the contained side. Public things (a base JRE image) may still
+be pulled. Today aeo has no push path: the image is named in the composition
+and the innermost engine fetches it, or it is baked into the guest image.
+`share()` does not cross a bhyve boundary and the agent's verbs are lifecycle
+only.
+
+- [ ] **`deliver(src, dst)`** — a setter naming a local file and where it
+      lands in the node. The runner takes the sha256 at the source; a new
+      agent verb carries the file in pieces over the sealed channel; each hop
+      relays to the next agent down, checks the digest before putting the
+      file in place (fail-closed, read-only), and audits it. `aeo down`
+      removes it and verifies it gone. NOT STARTED. Unknown: how the sealed
+      channel behaves with a 100 MB payload; a relay through two or more
+      agents has never been run.
+- [ ] **Delta transfer with the zsync port** (`~/scm/zsync`,
+      aether-lang-dev/zsync-port, Artistic-2.0) as a package dependency of
+      the runner and the agent: the orchestrator sends a control file, the
+      agent answers with the ranges it lacks, the orchestrator sends those.
+      Waiting on zsync: the ask is
+      `zsync/asks/FROM-aeo-engine-as-a-package-dependency.md` (export the
+      modules, declare the C shim, a make-control-file function, a tag, a
+      licence note). A scratch consumer shaped like aeo's builds already
+      round-tripped a fixture through the engine with two one-line changes
+      to a scratch copy, and cross-built static for aarch64-linux-musl
+      (built, not run).
+- [x] **aeo's builds can take a package dependency** (2026-12-22, ae
+      0.986.0, this box). `ae` finds `aether.toml` by walking up from the
+      directory it RUNS in, and aeo compiles `lib/` in two scratch dirs, so:
+      the front door stages `$AEO_HOME/aether.toml` beside `run.ae`, runs the
+      build there, and counts the manifest in the build-cache key;
+      `tools/build-agent.sh` copies it into its scratch dir.
+      `test/package-dep-live.sh`, 14 passing: a fixture package whose module
+      ships a C file with `@source` (the zsync shape) is built into a
+      composition and into an agent; without the manifest neither builds;
+      a changed manifest rebuilds; a relative `AEO_WORK` works; with no
+      manifest a plain composition builds as before. aeo still has NO
+      `aether.toml` and no dependency, so nothing changes for anyone yet.
+      Open when the first dependency lands:
+      - a declared dependency that is not installed stops EVERY `aeo up`
+        ("dependency … is not installed"), so `get.sh`, the release bundle
+        and the CI workflows must run `ae add` for each one first, and a
+        fleet host that builds compositions needs the package too;
+      - the release workflow's FreeBSD and Windows agent builds run a bare
+        `ae build` from the repo root (manifest found there; untested);
+      - a `[patch]` path in aeo's manifest must be absolute (a relative one
+        is read against the staging dir);
+      - the runner's spec subprocesses (`check`/`smoke`/`suite`) run `ae`
+        from the operator's directory, with no manifest: a spec that imports
+        a lib/ module that imports a package will not resolve;
+      - the `ae` container-shim route (immutable hosts) was not run.
+
 ### Strands-inspired honesty track
 This section is the record for the aeo track (self-contained — the original
 cross-repo planning doc, strand/strands_inspired_plan_for_aether_and_aeo.md, is now

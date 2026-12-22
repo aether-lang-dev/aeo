@@ -585,6 +585,26 @@ Reference checkouts in `~/scm`, all verified Apache-2.0 on 2026-11-25:
 (LGPL), Terraform and Nomad (BSL), OpenTofu (MPL). Don't use other projects'
 names as aeo feature names — the licence grants no trademark rights.
 
+### A package dependency is a third thing (2026-12-22)
+
+Neither derived nor original: an Aether PACKAGE (`ae add`, pinned by tree
+hash in `aether.toml`) is someone else's source, kept under
+`~/.aether/packages/`, compiled into aeo's binaries and never copied into
+this tree. aeo has none yet; the first is expected to be the zsync port
+(Artistic-2.0) for artifact delivery. Rules:
+
+- **Its source never enters this repo**, whatever its licence. The zsync
+  port's own notes say the same of its Artistic-2.0 source.
+- **It gets a NOTICE entry** in the wording its own project asks for.
+- **Don't expose it directly**: use it inside an aeo feature, never as a
+  pass-through command (our reading of Artistic-2.0 section 8, which
+  allows embedding provided no direct interface to the package is exposed;
+  not legal advice).
+- **Both scratch builds carry the manifest**: the front door stages
+  `aether.toml` beside `run.ae` and builds there; `tools/build-agent.sh`
+  copies it. `ae` looks for a manifest from the directory it runs in, not
+  from the source file. `test/package-dep-live.sh` proves both.
+
 ## Delegate or port? (agreed 2026-11-25)
 
 **Delegate what enforces or runs; port what decides.**

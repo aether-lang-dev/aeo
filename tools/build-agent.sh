@@ -44,6 +44,10 @@ FROM="ae ${VER:-unknown} linux-$(uname -m)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 cp -R "$ROOT/lib" "$WORK/lib"
+# aeo's package manifest, when it has one: `ae build` below runs in $WORK and
+# finds a manifest by walking up from there, so without this copy a lib/ module
+# that imports a package dependency would not resolve.
+[ -f "$ROOT/aether.toml" ] && cp "$ROOT/aether.toml" "$WORK/aether.toml"
 # The entry is built from the copy too: `ae build` resolves modules beside the
 # source file's own tree before --lib, so building $ROOT/bin/… would pick up
 # the repo's empty stub (measured: the result reported "not embedded").
