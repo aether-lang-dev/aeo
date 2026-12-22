@@ -867,6 +867,31 @@ engine fetches, or baking into the guest image.
               not-up once the declaration is forgotten, container or not.
             - D4 workloads live in the agent unit's cgroup: restarting the
               agent stops them; the C1 unit wants KillMode=process.
+            RUN 2026-12-22 on cachyos KVM (Debian 12 guest, podman 4.3.1;
+            REPLY "Case A: declared workload"): an inline dockerfile() was
+            built IN THE GUEST and run as aeo-aeodpctr (`localhost/aeo-wl-…`,
+            --network host, no /aeo-agent), env with spaces arrived whole,
+            the delivered file read-only with the right sha256; `aeo down`
+            stopped it, and after a hard halt the disk shows the container,
+            the delivered dir and the declaration gone, `deliver-remove` and
+            `workload-remove` in the guest audit (the sync fix holds). An
+            exiting image fails the node in 18 s. Old agent (be148f9):
+            REFUSED; AEO_AGENT_STANDIN=1 warns, audits `workload-standin`,
+            runs debian + /aeo-agent. Found there, OPEN:
+            - W1 a health that never passes fails the NODE at the level
+              window (120 s) but `aeo up` takes 656 s: agent_delegate_at's
+              own 300-poll status loop (~10 min) blocks the actor, and the
+              teardown waits for it (down report 478 s, `failed`). Status
+              has no failed state for health, only pending.
+            - W2 the built image (localhost/aeo-wl-<node>) stays in the
+              guest after undelegate.
+            - W3 the refusal for an old agent reads "the agent answered ."
+              (an empty answer, printed as nothing).
+            - test/workload-live.sh: cachyos 41 pass + 1 SKIP (stand-in:
+              host-built agent links libssl.so.4); ae-x64 40 pass, 2 FAIL
+              = D1 (podman 3.4.4, no `rm -t`), and its cleanup uses `-t 0`
+              too, so it leaves aeo-aeo-wlt-exits/-standin behind (removed
+              by hand).
           NOT carried to a nested node, on this route or the ssh one:
           limit{}, constrain{}, attest(), publish(), share(), expose(),
           and command()/exec_entrypoint() (neither route has a field).

@@ -800,3 +800,107 @@ vm-bhyve's `-C -u` already owns.
 
 kvm could do the same, or keep `build_agent_seed`. Either way the binary
 the guest runs is the one the orchestrator was built with, every boot.
+
+## Case A: declared workload (bc7dbe2)
+
+cachyos KVM, as before. Each run used a fresh copy of `base-podman.qcow2`
+(Debian 12, podman 4.3.1, debian:stable-slim loaded; nothing pulled). The
+guest agents were built on ae-x64 at bc7dbe2, and at be148f9 for the old
+one. There were no workarounds; aeo built its own seed with the
+`xorriso -as mkisofs` fallback.
+
+The nested container's declaration:
+- an inline `dockerfile()`: FROM debian:stable-slim, a marker file, and a
+  CMD that writes `$GREETING` and the delivered file's sha256, then touches
+  `/tmp/ready` after 5 s and sleeps;
+- `env("GREETING", "hello from aeo with spaces")`;
+- `health("test -f /tmp/ready")`;
+- `deliver(<5 MB>, "app.jar")`.
+
+1. **Declared workload: PASS.** `up ok` in 44 s, exit 0.
+   - The guest runs `aeo-aeodpctr` from `localhost/aeo-wl-aeodpctr:latest`
+     (built in the guest), with command `sh -c echo "GREET…` and NetworkMode
+     `host`. It has no `/aeo-agent`.
+   - In the container:
+     - `/built-marker` reads `built-from-the-declaration`;
+     - `/tmp/env.txt` reads `GREETING=hello from aeo with spaces`;
+     - `/tmp/sum.txt` holds the source's sha256;
+     - `/aeo/delivered/app.jar` is 0444, and a write gives `Read-only
+       file system`.
+   - `/root/.aeo/workload/` is 0700, and the spec, state and log files in
+     it are 0600.
+   - The guest audit has `deliver` (sha256) and `workload
+     from=dockerfile inline env=1 health=yes`, chain INTACT. The host audit
+     has the same entries with `route=agent`.
+   - Health gating: the container was "Up 8 seconds" when inspected right
+     after `up` returned, and its health passes 5 s after start.
+2. **Failure paths: PASS, but a failing health takes 11 minutes.**
+   - **Image that exits** (`image("debian:stable-slim")`, whose shell
+     exits at once): `aeo: [aeodpctr] up failed: aeo: nested node
+     'aeodpctr' failed in guest 'aeodpvm'`. The node failed at 17.7 s; the
+     whole `up` took 41 s, exit 1.
+   - **Health that never passes** (`health("false")`): the node fails at
+     the level window:
+     ```
+     aeo: [aeodpctr] NOT UP at level timeout — state=BOOTING (never became ready in 120000ms)
+     aeo: [aeodpctr] up failed: aeo: nested node 'aeodpctr' did not come up in guest 'aeodpvm' (timeout)
+     ```
+     The report has `timeout` at 154 s, but `aeo up` returned only after
+     **656 s** (exit 1). `agent_delegate_at`'s own status poll (300 × 2 s
+     plus request time) keeps the actor busy, and the teardown's
+     `wait_for_idle` waits for it. That down report took 478 s and says
+     `failed`. Booted afterwards, the guest was clean: no container, no
+     delivered or workload files, and `deliver-remove` and
+     `workload-remove` in the audit.
+   - The agent has no "failed" state for a health that never passes, only
+     `pending`.
+   - Suggested change: bound the delegate's status poll by the node's
+     window, or have the runner's level timeout stop it.
+3. **down: PASS, including the sync fix.**
+   - `aeo down` exit 0, `down ok`, the container `stopped` (call 283 ms).
+   - The VM is halted as before. Booting the disk afterwards:
+     - no containers;
+     - `/root/.aeo/delivered/` and `/root/.aeo/workload/` are empty;
+     - the guest audit ends with `deliver-remove` and `workload-remove
+       declaration and build files removed at undelegate`, chain INTACT.
+   - The built image `localhost/aeo-wl-aeodpctr` is still in the guest's
+     image store; undelegate does not `rmi` it.
+4. **Old agent (be148f9): PASS.**
+   - Without the override:
+     ```
+     aeo: [aeodpctr] up failed: aeo: [aeodpctr] REFUSED — the agent at http://127.0.0.1:29460 did not take the declared workload: the agent answered . (An agent older than this verb would start a stand-in container, not what was declared. AEO_AGENT_STANDIN=1 accepts that.)
+     ```
+     Exit 1, host audit `workload-refuse`. ("the agent answered ." is an
+     empty answer printed as nothing.)
+   - With `AEO_AGENT_STANDIN=1`: `WARNING the guest's agent did not take the
+     declared workload …; AEO_AGENT_STANDIN is set, so a STAND-IN container
+     will run instead of it`, `up ok`, host audit `workload-standin`. The
+     guest runs `debian:stable-slim /aeo-agent`: no `/built-marker`,
+     `GREETING` empty, `app.jar` mounted. Its down was ok.
+5. **`test/workload-live.sh`:**
+   - **cachyos** (podman 6.2.1, ae 0.1010.0): all passed, 41 PASS, 1 SKIP.
+     Section 7's stand-in skips: the host-built agent links libssl.so.4.
+   - **ae-x64** (Ubuntu 22.04, podman 3.4.4, ae 0.1002.0): 40 PASS,
+     **2 FAIL**:
+     ```
+     FAIL: undelegate reports down
+       wanted:  down
+       got:    report courier-2465151 aeo-wlt-df failed
+     FAIL: the container is gone
+     ```
+     podman 3.4.4 has no `rm -t` (`Error: unknown shorthand flag: 't' in
+     -t`). This is case B's D1, on a second box. The test's own cleanup uses
+     `podman rm -f -t 0` too, so it left `aeo-aeo-wlt-exits` and
+     `aeo-aeo-wlt-standin` running on ae-x64; I removed them by name.
+
+**Examples: nothing to drop.** No example declares limit{}, constrain{},
+attest(), publish() or share() on a nested container. `constrain(db_vm)` and
+`constrain(python_vm)` in the bhyve examples target the VMs. The nested
+containers in the kvm, bhyve and proxmox examples declare only image(),
+expose(), env(), health(), depends(), engine() and up_within().
+
+Clean-up: no VM, unit, port or seed of mine is left, `run.qcow2` is deleted,
+and so is the ae-x64 build dir. Kept on cachyos: the Debian image,
+`base-podman.qcow2`, the agents (`aeo-agent-new` is now bc7dbe2,
+`aeo-agent-old` be148f9), the compositions `good.ae`, `badhealth.ae` and
+`exits.ae`, and the logs.
