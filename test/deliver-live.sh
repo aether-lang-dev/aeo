@@ -199,8 +199,11 @@ else
         refused "$got" "the child cannot write there"
         rep="$(curl -sS --max-time 30 -X POST --data "undelegate wrong-token $N-kid" "$BASE3/dispatch" 2>/dev/null)"
         podman container exists "aeo-$N-kid" && pass "undelegate with a wrong token removes nothing" || fail "undelegate with a wrong token removes nothing"
+        t0=$(date +%s)
         rep="$(curl -sS --max-time 30 -X POST --data "undelegate $TOK $N-kid" "$BASE3/dispatch" 2>/dev/null)"
+        t1=$(date +%s)
         want "$rep" " down" "undelegate reports the child down"
+        [ $((t1 - t0)) -lt 8 ] && pass "and answers inside the runner's patience ($((t1 - t0))s)" || fail "undelegate took $((t1 - t0))s"
         podman container exists "aeo-$N-kid" && fail "undelegate removes the child container" || pass "undelegate removes the child container"
         [ ! -e "$WORK/droot3/$N-kid" ] && pass "and what was delivered for it" || fail "and what was delivered for it"
         want "$(cat "$WORK/audit3.log")" "deliver-remove" "and audits the removal"

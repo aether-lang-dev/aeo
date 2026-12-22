@@ -340,6 +340,15 @@ _batchable(nm: string) -> int {
         return 0
     }
     k = compose.get_kind(nm)
+    // AGENT PATH: a kvm/bhyve guest is "up" once its RESIDENT AGENT answers
+    // (driver_vm.probe asks /health), not once qemu has a pid. Batched, it
+    // was promoted about a second after qemu started, and the first thing
+    // sent to its agent (a deliver) got no answer. Found on real KVM.
+    if _agent_path_on() == 1 {
+        if k == "kvm" || k == "bhyve" {
+            return 0
+        }
+    }
     if _pidfile_of(nm, k) != "" {
         return 1
     }
@@ -988,6 +997,13 @@ _deliver_local(nm: string, k: string) -> string {
 _deliver_agent(nm: string, k: string, base: string, tok: string) -> string {
     all = compose.get_delivers(nm)
     n = deliver.entries_count(all)
+    if n > 0 {
+        // a guest can have its address before its agent listens; `delegate`
+        // retries for 2 minutes, and a delivery goes first, so it waits too
+        if driver_vm.agent_wait_health(base, 40) == 0 {
+            return _deliver_refuse(nm, k, "the agent at ${base} did not answer /health within 2 minutes")
+        }
+    }
     i = 0
     while i < n {
         e = deliver.entries_at(all, i)
@@ -2483,12 +2499,19 @@ _mark_gone(nm: string) {
 // AND top-level (a NESTED container's probe goes through the guest's agent, so
 // it keeps the per-node driver_probe path).
 // 1 if nm is nested in a bhyve VM (its guest runs it; reached over ssh).
+// 1 for a node that runs INSIDE a VM guest (bhyve, kvm, proxmox_vm): the
+// host's engine cannot see it, so it is stopped and checked through the
+// guest (driver_down: the agent's undelegate, or ssh), never by the host's
+// engine sweep. It was bhyve only; a container in a kvm or proxmox guest was
+// "swept" by the host's podman, which did nothing, and never reached
+// driver_down. Found on real KVM.
 _in_bhyve_guest(nm: string) -> int {
     h = compose.get_host(nm)
     if h == "" {
         return 0
     }
-    if compose.get_kind(h) == "bhyve" {
+    hk = compose.get_kind(h)
+    if hk == "bhyve" || hk == "kvm" || hk == "proxmox_vm" {
         return 1
     }
     return 0
@@ -4741,11 +4764,21 @@ main() {
         if _supervised() == 1 {
             if _sup_present() == 1 {
                 run_down_supervised()
+                if run_report.overall() != "ok" {
+                    println("aeo: down FAILED (via supervisor): something is still there — see `aeo report`")
+                    exit(1)
+                }
                 println("aeo: torn down (via supervisor)")
                 return
             }
         }
         run_down()
+        // a teardown that left something behind is not a success: it used to
+        // print "torn down" and exit 0 whatever its own report said
+        if run_report.overall() != "ok" {
+            println("aeo: down FAILED: something is still there — see `aeo report`")
+            exit(1)
+        }
         println("aeo: torn down")
         return
     }

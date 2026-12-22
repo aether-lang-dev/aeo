@@ -780,6 +780,60 @@ engine fetches, or baking into the guest image.
         hop already reaches the final node: the guest's agent places the
         file and mounts it into the container. A third level is a bring-up
         feature first, a delivery feature second.
+      - RUN ON REAL VMs 2026-12-22 by M6-ae (asks/REPLY-deliver-fleet-proof.md,
+        cases A and B): the runner's agent route WORKS. cachyos KVM, Debian
+        12 guest: `aeo up` in 37 s, the container reads the file with the
+        right sha256, read-only, both audit trails agree. GhostBSD, bhyve
+        Ubuntu guest, podman: the same, 29.7 s; and its `aeo down` sends
+        undelegate, the container and the file go, the removal is audited.
+        Wrong token refuses on both. Both needed workarounds, for these:
+        FIXED after case A (written on the Chromebook, where the agent half
+        and the suite were re-run; NOT yet re-run on a VM):
+        - a kvm/bhyve guest on the agent path was promoted "up" a second
+          after qemu started (it was batched on its pidfile), so the
+          delivery got no answer. Now it takes the per-node probe, which
+          asks the agent's /health; and a delivery waits up to 2 minutes
+          for /health itself.
+        - the seed started the guest agent with no HOME: every delivery was
+          refused no-root and there was no audit trail. HOME=/root now.
+        - `aeo down` never sent undelegate for a container in a kvm or
+          proxmox guest: the host's engine sweep took it. Now any node in a
+          VM guest goes through driver_down.
+        - `aeo down` exited 0 when its own report said failed. It exits 1.
+        - undelegate took 10.45 s (the child's PID 1 ignores SIGTERM) and
+          the runner gave up at 10: a success read as "did not answer". The
+          agent now removes with no stop grace (1 s measured here) and the
+          runner waits 60 s for this verb.
+        - the seed ISO needs mkisofs; genisoimage or xorriso now do too.
+        OPEN from case A:
+        - a delivery arriving during an undelegate of the same node loses
+          its directory (cannot-place). The slow undelegate that triggered
+          it is fixed; the agent does not yet refuse the overlap.
+        - a put-begin sealed with the wrong token cannot be read by the
+          agent, so its trail cannot say a delivery was attempted; it is
+          counted as bad_key in the attack telemetry only.
+        OPEN from case B (bhyve), none written:
+        - C3, THE BIG ONE: on the agent path a nested container is a
+          STAND-IN. `delegate` carries only a name; the guest agent runs
+          AEO_CHILD_IMAGE with an aeo-agent in it. The declared image, env,
+          ports, health and dockerfile are all dropped: db was not redis
+          and app was not the /add service. So today a file can be
+          delivered to a container that is not the workload. The ssh route
+          runs the real workload but cannot take a delivery. Closing this
+          is a protocol change (the node's declaration has to reach the
+          guest's agent) and is the next piece of work for Paul's scenario.
+        - C1: bhyve_up plants no agent in the guest (only kvm builds a
+          seed). M6-ae put one in the disk by hand.
+        - C2: the runner dials a bhyve guest's agent at 127.0.0.1 (kvm's
+          port forward). bhyve should use the guest's ipam address and
+          9450, as proxmox does. A forwarder stood in.
+        - containerfile() on a nested node is silently ignored; dockerfile()
+          on the ssh route builds IN THE GUEST; on the agent path nothing
+          is built at all (C3).
+        - pf lets the host reach guest port 9450 without the policy saying
+          so; pf.flush leaves /etc/pf.anchors/aeo-<vm> files; an image with
+          no recipe silently clones aeo-base@golden; concurrent runs share
+          /tmp/aeo-build unless AEO_WORK is set.
       - one hop. A relay through two agents (host -> VM agent -> container
         agent) is not built: the middle agent places the file and mounts it
         into the child, it does not forward it.

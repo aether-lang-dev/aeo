@@ -1165,6 +1165,10 @@ _child_remove(child: string) -> int {
     av = list_new()
     list_add(av, "rm")
     list_add(av, "-f")
+    // no stop grace: the child's PID 1 is an agent that ignores SIGTERM, so
+    // the default grace (10 s) was spent waiting for nothing
+    list_add(av, "-t")
+    list_add(av, "0")
     list_add(av, "aeo-${child}")
     out, status, err = run_capture("podman", av, null)
     list_free(av)

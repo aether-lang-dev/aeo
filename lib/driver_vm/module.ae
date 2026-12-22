@@ -36,7 +36,7 @@ import death (unit_death_line)
 
 exports (
     name,
-    up, bhyve_up, guest_container_up, guest_container_probe, guest_container_down, agent_delegate, agent_delegate_at, agent_delegate_fire, agent_undelegate_at, agent_status, agent_status_at, build_agent_seed, exec_capture, down, probe,
+    up, bhyve_up, guest_container_up, guest_container_probe, guest_container_down, agent_delegate, agent_delegate_at, agent_delegate_fire, agent_undelegate_at, agent_wait_health, agent_status, agent_status_at, build_agent_seed, exec_capture, down, probe,
     show_death_argv, death_state, guest_death_state, agent_death_at, agent_death_line, bhyve_death_state, bhyve_death_from_log, qemu_argv_shared,
     bhyve_argv, qemu_argv, qemu_argv_arch, bhyvectl_destroy_argv,
     pidfile_for, bootrom_path
@@ -410,7 +410,7 @@ build_agent_seed(res_name: string, token: string, agent_bin: string, ssh_key: st
     // it must NOT block agent start — installing it via cloud-init `packages:`
     // (which runs before runcmd) delayed the agent past the health budget and the
     // VM was declared failed. Background apt keeps the agent's start immediate.
-    list_add(sh, "set -e; rm -rf ${seed_dir}; mkdir -p ${seed_dir}; printf 'instance-id: ${res_name}\\nlocal-hostname: ${res_name}\\n' > ${seed_dir}/meta-data; printf '#cloud-config\\npassword: aeo\\nchpasswd: { expire: false }\\nssh_pwauth: true\\n${kline}runcmd:\\n  - [ sh, -c, \"m=/mnt/aeoseed; mkdir -p $m; mount /dev/sr0 $m 2>/dev/null || mount /dev/vdb $m 2>/dev/null || true; cp $m/aeo-agent /usr/local/bin/aeo-agent; chmod +x /usr/local/bin/aeo-agent; AEO_TRANSPORT=http AEO_PORT=9450 AEO_NODE=${res_name} AEO_TOKEN=${token} AEO_BIND=0.0.0.0 AEO_BOOT_NOOP=1 setsid /usr/local/bin/aeo-agent >/var/log/aeo-agent.log 2>&1 & ( DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq podman ) >/var/log/aeo-podman-install.log 2>&1 &\" ]\\n' > ${seed_dir}/user-data; cp ${agent_bin} ${seed_dir}/aeo-agent; mkisofs -o ${iso} -V cidata -J -r ${seed_dir}/meta-data ${seed_dir}/user-data ${seed_dir}/aeo-agent 2>/dev/null")
+    list_add(sh, "set -e; rm -rf ${seed_dir}; mkdir -p ${seed_dir}; printf 'instance-id: ${res_name}\\nlocal-hostname: ${res_name}\\n' > ${seed_dir}/meta-data; printf '#cloud-config\\npassword: aeo\\nchpasswd: { expire: false }\\nssh_pwauth: true\\n${kline}runcmd:\\n  - [ sh, -c, \"m=/mnt/aeoseed; mkdir -p $m; mount /dev/sr0 $m 2>/dev/null || mount /dev/vdb $m 2>/dev/null || true; cp $m/aeo-agent /usr/local/bin/aeo-agent; chmod +x /usr/local/bin/aeo-agent; HOME=/root AEO_TRANSPORT=http AEO_PORT=9450 AEO_NODE=${res_name} AEO_TOKEN=${token} AEO_BIND=0.0.0.0 AEO_BOOT_NOOP=1 setsid /usr/local/bin/aeo-agent >/var/log/aeo-agent.log 2>&1 & ( DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq podman ) >/var/log/aeo-podman-install.log 2>&1 &\" ]\\n' > ${seed_dir}/user-data; cp ${agent_bin} ${seed_dir}/aeo-agent; mk=mkisofs; command -v mkisofs >/dev/null 2>&1 || mk=genisoimage; command -v $mk >/dev/null 2>&1 || mk=\"xorriso -as mkisofs\"; $mk -o ${iso} -V cidata -J -r ${seed_dir}/meta-data ${seed_dir}/user-data ${seed_dir}/aeo-agent 2>/dev/null")
     out, status, err = run_capture("/bin/sh", sh, null)
     list_free(sh)
     if status != 0 {
@@ -706,13 +706,36 @@ agent_delegate_fire(base: string, host_vm: string, child: string, token: string)
     }
     return "aeo: guest '${host_vm}' agent never accepted delegate '${child}' (agent up on :9450?)"
 }
+// agent_wait_health(base, tries) — 1 once the agent at `base` answers /health,
+// polling every 3 s up to `tries` times; 0 if it never does.
+agent_wait_health(base: string, tries: int) -> int {
+    i = 0
+    while i < tries {
+        av = list_new()
+        list_add(av, "-fsS")
+        list_add(av, "--max-time")
+        list_add(av, "3")
+        list_add(av, "${base}/health")
+        out, status, err = run_capture("curl", av, null)
+        list_free(av)
+        if status == 0 {
+            return 1
+        }
+        _sleep_s(3)
+        i = i + 1
+    }
+    return 0
+}
+
 // agent_undelegate_at(base, ...) — the teardown twin of agent_delegate_at: ask
 // the guest's resident agent to stop the child container it started for
 // `child` and to forget what was delivered for it. "" once the agent reports
 // the child down. An agent that does not answer is an ERROR here, not "gone":
 // the caller decides what an unreachable guest means.
 agent_undelegate_at(base: string, host_vm: string, child: string, token: string) -> string {
-    rep = _agent_post(base, "undelegate ${token} ${child}")
+    // stopping a container can take the engine's whole stop grace; the
+    // ordinary 10 s reply budget read a slow success as no answer
+    rep = _agent_post_t(base, "undelegate ${token} ${child}", 60)
     if string_contains(rep, "unauthorized") == 1 {
         return "aeo: guest '${host_vm}' agent rejected undelegate '${child}': unauthorized (token mismatch)"
     }
@@ -787,9 +810,12 @@ agent_death_line(rep: string) -> string {
 // POST a protocol line to the agent's /dispatch, return the reply body ("" on
 // error). Shared by delegate + status polling.
 _agent_post(base: string, body: string) -> string {
+    return _agent_post_t(base, body, 10)
+}
+_agent_post_t(base: string, body: string, secs: int) -> string {
     av = list_new()
     list_add(av, "-c")
-    list_add(av, "curl -sS --max-time 10 -X POST --data ${_shquote(body)} ${base}/dispatch")
+    list_add(av, "curl -sS --max-time ${_itoa(secs)} -X POST --data ${_shquote(body)} ${base}/dispatch")
     out, status, err = run_capture("/bin/sh", av, null)
     list_free(av)
     if status != 0 {
