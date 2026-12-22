@@ -1,0 +1,295 @@
+// lib/workload — what a nested node IS, in a form that travels to the agent
+// that will start it.
+//
+// A container declared inside a VM guest is started by the guest's resident
+// agent. `delegate` carries only a NAME, so the agent used to start a stand-in
+// (a stock image with an agent in it) and everything the composition said —
+// image, dockerfile, entrypoint, env, health — was dropped. This module is the
+// declaration as one protocol field: the runner builds it from the
+// composition, sends it sealed (`workload <tok> <node> <spec>`), and the agent
+// starts exactly that.
+//
+// FORM: items joined by ',', each `key:hex(value)`. Hex, so a value can hold
+// anything (a Dockerfile's newlines, an env value's spaces) and the whole spec
+// has no space in it. A key may repeat (`env`). Pure: no I/O, no state.
+//
+// What it does NOT carry (so a nested node does not get it, on this route or
+// the ssh one): limit{}, constrain{}, attest(), publish(), share(). The
+// runner refuses nothing for those today; that is recorded in TODO.md.
+
+import std.string (string_length, string_substring, string_index_of, string_char_at, string_from_char, string_equals, string_split, string_array_size, string_array_get, string_array_free)
+
+exports ( put, get, count, at, valid, max_len, hex, unhex, summary )
+
+// The longest spec an agent takes. A Dockerfile or a one-file program fits;
+// anything larger is an artifact, and those are deliver()ed.
+max_len() -> int { return 262144 }
+
+_nib(v: int) -> string {
+    if v < 10 {
+        return string_from_char(48 + v)
+    }
+    return string_from_char(87 + v)
+}
+
+_unnib(c: int) -> int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+// text -> lowercase hex. Built in blocks: one concat per character on a long
+// value would copy the whole string each time.
+hex(s: string) -> string {
+    n = string_length(s)
+    out = ""
+    blk = ""
+    i = 0
+    while i < n {
+        c = string_char_at(s, i)
+        if c < 0 { c = c + 256 }
+        blk = "${blk}${_nib((c >> 4) & 15)}${_nib(c & 15)}"
+        i = i + 1
+        if (i % 64) == 0 {
+            out = "${out}${blk}"
+            blk = ""
+        }
+    }
+    return "${out}${blk}"
+}
+
+// hex -> text. ok is 0 for an odd length, a non-hex digit, or a NUL byte (no
+// value here has one, and a string could not hold it).
+unhex(h: string) -> (string, int) {
+    n = string_length(h)
+    if (n % 2) != 0 {
+        return "", 0
+    }
+    out = ""
+    blk = ""
+    i = 0
+    while i < n {
+        hi = _unnib(string_char_at(h, i))
+        lo = _unnib(string_char_at(h, i + 1))
+        if hi < 0 || lo < 0 {
+            return "", 0
+        }
+        v = (hi << 4) | lo
+        if v == 0 {
+            return "", 0
+        }
+        blk = "${blk}${string_from_char(v)}"
+        i = i + 2
+        if (i % 128) == 0 {
+            out = "${out}${blk}"
+            blk = ""
+        }
+    }
+    return "${out}${blk}", 1
+}
+
+_known(key: string) -> int {
+    if string_equals(key, "image") == 1 { return 1 }
+    if string_equals(key, "dockerfile") == 1 { return 1 }
+    if string_equals(key, "entrypoint") == 1 { return 1 }
+    if string_equals(key, "ep_file") == 1 { return 1 }
+    if string_equals(key, "ep_run") == 1 { return 1 }
+    if string_equals(key, "base") == 1 { return 1 }
+    if string_equals(key, "health") == 1 { return 1 }
+    if string_equals(key, "env") == 1 { return 1 }
+    return 0
+}
+
+// spec with one more item. An empty value adds nothing.
+put(spec: string, key: string, value: string) -> string {
+    if string_length(value) == 0 {
+        return spec
+    }
+    item = "${key}:${hex(value)}"
+    if string_length(spec) == 0 {
+        return item
+    }
+    return "${spec},${item}"
+}
+
+// The i-th value under `key` ("" if there is none, or it does not decode).
+at(spec: string, key: string, i: int) -> string {
+    if string_length(spec) == 0 {
+        return ""
+    }
+    parts = string_split(spec, ",")
+    n = string_array_size(parts)
+    seen = 0
+    found = ""
+    j = 0
+    while j < n {
+        it = string_array_get(parts, j)
+        c = string_index_of(it, ":")
+        if c > 0 {
+            if string_equals(string_substring(it, 0, c), key) == 1 {
+                if seen == i {
+                    v, ok = unhex(string_substring(it, c + 1, string_length(it)))
+                    if ok == 1 {
+                        found = v
+                    }
+                    j = n
+                }
+                seen = seen + 1
+            }
+        }
+        j = j + 1
+    }
+    string_array_free(parts)
+    return found
+}
+
+get(spec: string, key: string) -> string {
+    return at(spec, key, 0)
+}
+
+count(spec: string, key: string) -> int {
+    if string_length(spec) == 0 {
+        return 0
+    }
+    parts = string_split(spec, ",")
+    n = string_array_size(parts)
+    seen = 0
+    j = 0
+    while j < n {
+        it = string_array_get(parts, j)
+        c = string_index_of(it, ":")
+        if c > 0 {
+            if string_equals(string_substring(it, 0, c), key) == 1 {
+                seen = seen + 1
+            }
+        }
+        j = j + 1
+    }
+    string_array_free(parts)
+    return seen
+}
+
+// "" for a spec an agent may act on, else why not. Every item must be a known
+// key with a value that decodes; an env value must be NAME=…; and there must
+// be something to run.
+valid(spec: string) -> string {
+    if string_length(spec) == 0 {
+        return "empty"
+    }
+    if string_length(spec) > max_len() {
+        return "too-long"
+    }
+    parts = string_split(spec, ",")
+    n = string_array_size(parts)
+    why = ""
+    j = 0
+    while j < n {
+        it = string_array_get(parts, j)
+        c = string_index_of(it, ":")
+        if c <= 0 {
+            why = "malformed"
+        } else {
+            key = string_substring(it, 0, c)
+            if _known(key) == 0 {
+                why = "unknown-key"
+            } else {
+                v, ok = unhex(string_substring(it, c + 1, string_length(it)))
+                if ok == 0 || string_length(v) == 0 {
+                    why = "malformed"
+                } else {
+                    if string_equals(key, "env") == 1 {
+                        if _env_ok(v) == 0 {
+                            why = "bad-env"
+                        }
+                    }
+                    if string_equals(key, "ep_file") == 1 {
+                        if _plain_name(v) == 0 {
+                            why = "bad-ep-file"
+                        }
+                    }
+                }
+            }
+        }
+        if string_length(why) > 0 {
+            j = n
+        }
+        j = j + 1
+    }
+    string_array_free(parts)
+    if string_length(why) > 0 {
+        return why
+    }
+    if count(spec, "image") + count(spec, "dockerfile") + count(spec, "entrypoint") == 0 {
+        return "nothing-to-run"
+    }
+    return ""
+}
+
+// NAME=value, NAME of [A-Za-z_][A-Za-z0-9_]*
+_env_ok(pair: string) -> int {
+    eq = string_index_of(pair, "=")
+    if eq <= 0 {
+        return 0
+    }
+    i = 0
+    while i < eq {
+        c = string_char_at(pair, i)
+        ok = 0
+        if c >= 65 && c <= 90 { ok = 1 }
+        if c >= 97 && c <= 122 { ok = 1 }
+        if c == 95 { ok = 1 }
+        if i > 0 {
+            if c >= 48 && c <= 57 { ok = 1 }
+        }
+        if ok == 0 {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// a file name the agent will create in its build directory: no path in it
+_plain_name(v: string) -> int {
+    n = string_length(v)
+    if n == 0 || n > 64 {
+        return 0
+    }
+    if string_char_at(v, 0) == 46 {
+        return 0
+    }
+    i = 0
+    while i < n {
+        c = string_char_at(v, i)
+        ok = 0
+        if c >= 65 && c <= 90 { ok = 1 }
+        if c >= 97 && c <= 122 { ok = 1 }
+        if c >= 48 && c <= 57 { ok = 1 }
+        if c == 46 || c == 95 || c == 45 { ok = 1 }
+        if ok == 0 {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// One line for an audit entry: what it runs and how many env names, never an
+// env VALUE.
+summary(spec: string) -> string {
+    how = "image"
+    what = get(spec, "image")
+    if count(spec, "dockerfile") > 0 {
+        how = "dockerfile"
+        what = "inline"
+    }
+    if count(spec, "entrypoint") > 0 {
+        how = "entrypoint"
+        what = get(spec, "base")
+    }
+    h = "no"
+    if count(spec, "health") > 0 {
+        h = "yes"
+    }
+    return "from=${how} ${what} env=${count(spec, "env")} health=${h}"
+}

@@ -28,7 +28,7 @@ import std.os
 import std.os (run_capture, platform)
 import std.list
 import std.config
-import std.string (string_length, string_char_at, string_contains, string_equals)
+import std.string (string_length, string_char_at, string_contains, string_equals, string_trim, bytes)
 import std.time (now_ms)
 import protocol
 import agent_auth
@@ -46,6 +46,7 @@ import confine_landlock
 import sandbox_preload
 import audit
 import deliver
+import workload
 import std.fs
 import driver_lxc
 import driver_nspawn
@@ -267,7 +268,304 @@ _deliver_end(me: string, token: string, line: string, was_sealed: int) -> string
     }
     println("aeo-agent[${me}]: placed ${final}")
     _audit_deliver(node, "deliver", "name=${name} bytes=${size_s} sha256=${sha} at=${final}")
+    _flush_disk()
     return protocol.encode_report(token, node, "placed")
+}
+
+// ---- declared workloads (lib/workload): what a delegated node IS -------------
+//
+// `workload <tok> <node> <spec>` is taken only SEALED and only by an agent with
+// a token (the spec holds the node's env). It is kept in a 0600 file under a
+// 0700 directory until `undelegate`; `delegate` then starts exactly that, as
+// the container aeo-<node>, on the guest's network, with what was delivered
+// for it mounted read-only. The start is detached (a build can take minutes):
+// this binary re-runs itself as `aeo-agent workload-up <node>`, so no env
+// value ever passes through a shell string.
+
+_wl_root() -> string {
+    r = _env_or("AEO_WORKLOAD_ROOT", "")
+    if string_length(r) > 0 {
+        return r
+    }
+    h = _env_or("HOME", "")
+    if string_length(h) == 0 {
+        return ""
+    }
+    return "${h}/.aeo/workload"
+}
+
+_wl_held(node: string) -> int {
+    r = _wl_root()
+    if string_length(r) == 0 {
+        return 0
+    }
+    if deliver.name_ok(node) == 0 {
+        return 0
+    }
+    return fs.exists("${r}/${node}.spec")
+}
+
+_workload_take(me: string, token: string, line: string, was_sealed: int) -> string {
+    node = protocol.arg1_of(line)
+    gate = _deliver_gate(me, token, "workload", was_sealed)
+    if gate != "" {
+        _audit_deliver(node, "workload-refuse", gate)
+        return protocol.encode_report(token, node, gate)
+    }
+    why = ""
+    if deliver.name_ok(node) == 0 {
+        why = "bad-node"
+        node = "unnamed"
+    }
+    sp = protocol.arg2_of(line)
+    if why == "" {
+        why = workload.valid(sp)
+    }
+    r = _wl_root()
+    if why == "" {
+        if string_length(r) == 0 {
+            why = "no-root"
+        }
+    }
+    if why == "" {
+        merr = fs.mkdir_p(r)
+        _c1, _c2, _c3 = fs.chmod(r, 448)
+        _ = fs.unlink("${r}/${node}.state")
+        werr = fs.write_atomic("${r}/${node}.spec", bytes(sp))
+        if werr != "" {
+            why = "cannot-keep"
+        } else {
+            _d1, _d2, _d3 = fs.chmod("${r}/${node}.spec", 384)
+        }
+    }
+    if why != "" {
+        println("aeo-agent[${me}]: workload ${node} refused: ${why}")
+        _audit_deliver(node, "workload-refuse", why)
+        return protocol.encode_report(token, node, "refused:${why}")
+    }
+    println("aeo-agent[${me}]: workload ${node} held")
+    _audit_deliver(node, "workload", workload.summary(sp))
+    return protocol.encode_report(token, node, "held")
+}
+
+// Start the declared workload, detached. Only the node's NAME is in the shell
+// string (checked: letters, digits, '.', '_', '-').
+_wl_fire(node: string) {
+    r = _wl_root()
+    me_bin = _self_exe()
+    if string_length(me_bin) == 0 {
+        me_bin = _env_or("AEO_AGENT_SELF", "/usr/local/bin/aeo-agent")
+    }
+    _ = fs.unlink("${r}/${node}.state")
+    av = list_new()
+    list_add(av, "-c")
+    list_add(av, "umask 077; setsid \"$1\" workload-up \"$2\" </dev/null >>\"$3\" 2>&1 &")
+    list_add(av, "sh")
+    list_add(av, me_bin)
+    list_add(av, node)
+    list_add(av, "${r}/${node}.log")
+    o, st, e = run_capture("/bin/sh", av, null)
+    list_free(av)
+}
+
+_wl_state(node: string, st: string) {
+    _ = fs.write_atomic("${_wl_root()}/${node}.state", bytes(st))
+    _c1, _c2, _c3 = fs.chmod("${_wl_root()}/${node}.state", 384)
+}
+
+// `aeo-agent workload-up <node>`: 0 once the container is started.
+_workload_up(node: string) -> int {
+    if deliver.name_ok(node) == 0 {
+        println("workload-up: bad node name")
+        return 2
+    }
+    r = _wl_root()
+    sp, rerr = fs.read("${r}/${node}.spec")
+    if rerr != "" {
+        println("workload-up ${node}: no declaration held: ${rerr}")
+        return 2
+    }
+    sp = string_trim(sp)
+    why = workload.valid(sp)
+    if why != "" {
+        println("workload-up ${node}: declaration refused: ${why}")
+        _wl_state(node, "failed:declaration")
+        return 1
+    }
+    if _wait_podman() == 0 {
+        println("workload-up ${node}: podman never appeared")
+        _wl_state(node, "failed:no-engine")
+        return 1
+    }
+    img = workload.get(sp, "image")
+    df = workload.get(sp, "dockerfile")
+    ep = workload.get(sp, "entrypoint")
+    if string_length(ep) > 0 {
+        f = workload.get(sp, "ep_file")
+        if string_length(f) == 0 { f = "app.py" }
+        run = workload.get(sp, "ep_run")
+        if string_length(run) == 0 { run = "python" }
+        base = workload.get(sp, "base")
+        if string_length(base) == 0 {
+            println("workload-up ${node}: an entrypoint needs a base image")
+            _wl_state(node, "failed:declaration")
+            return 1
+        }
+        q = "\""
+        df = "FROM ${base}\nCOPY ${f} /${f}\nCMD [${q}${run}${q}, ${q}/${f}${q}]\n"
+    }
+    if string_length(df) > 0 {
+        ctx = "${r}/${node}.ctx"
+        _r0 = fs.remove_tree(ctx)
+        merr = fs.mkdir_p(ctx)
+        werr = fs.write_atomic("${ctx}/Dockerfile", bytes(df))
+        if string_length(ep) > 0 {
+            f2 = workload.get(sp, "ep_file")
+            if string_length(f2) == 0 { f2 = "app.py" }
+            werr2 = fs.write_atomic("${ctx}/${f2}", bytes(ep))
+        }
+        img = "localhost/aeo-wl-${node}:latest"
+        bv = list_new()
+        list_add(bv, "build")
+        list_add(bv, "-t")
+        list_add(bv, img)
+        list_add(bv, "-f")
+        list_add(bv, "${ctx}/Dockerfile")
+        list_add(bv, ctx)
+        bout, bst, berr = run_capture("podman", bv, null)
+        list_free(bv)
+        if bst != 0 {
+            println("workload-up ${node}: build failed:")
+            println(bout)
+            _wl_state(node, "failed:build")
+            return 1
+        }
+    }
+    _gone = _child_remove(node)
+    rv = list_new()
+    list_add(rv, "run")
+    list_add(rv, "-d")
+    list_add(rv, "--name")
+    list_add(rv, "aeo-${node}")
+    // the guest's own network, as the ssh route does: tiers in one guest share
+    // its localhost, and a declared port is reachable at the guest's address
+    list_add(rv, "--network")
+    list_add(rv, "host")
+    dbase = deliver.root()
+    if string_length(dbase) > 0 {
+        dd = deliver.node_dir(dbase, node)
+        if fs.exists(dd) == 1 {
+            list_add(rv, "-v")
+            list_add(rv, "${dd}:${deliver.in_node_dir()}:ro")
+        }
+    }
+    n = workload.count(sp, "env")
+    i = 0
+    while i < n {
+        list_add(rv, "-e")
+        list_add(rv, workload.at(sp, "env", i))
+        i = i + 1
+    }
+    list_add(rv, img)
+    // a just-installed podman can fail its first run (exit 125); retry briefly
+    tries = 0
+    ok = 0
+    out = ""
+    while tries < 10 {
+        out, rst, rerr2 = run_capture("podman", rv, null)
+        if rst == 0 {
+            ok = 1
+            tries = 99
+        } else {
+            _g2 = _child_remove(node)
+            sleep(2000)
+            tries = tries + 1
+        }
+    }
+    list_free(rv)
+    if ok == 0 {
+        println("workload-up ${node}: run failed:")
+        println(out)
+        _wl_state(node, "failed:run")
+        return 1
+    }
+    println("workload-up ${node}: started")
+    _wl_state(node, "started")
+    return 0
+}
+
+// up      the container is running and its health command (if any) exits 0
+// failed  the start gave up, or the container has exited
+// pending otherwise
+_wl_status(node: string) -> string {
+    r = _wl_root()
+    stt, rerr = fs.read("${r}/${node}.state")
+    if rerr != "" {
+        return "pending"
+    }
+    stt = string_trim(stt)
+    if string_contains(stt, "failed") == 1 {
+        return "failed"
+    }
+    iv = list_new()
+    list_add(iv, "inspect")
+    list_add(iv, "-f")
+    list_add(iv, "{{.State.Status}}")
+    list_add(iv, "aeo-${node}")
+    o, st, e = run_capture("podman", iv, null)
+    list_free(iv)
+    if st != 0 {
+        return "pending"
+    }
+    o = string_trim(o)
+    if string_equals(o, "exited") == 1 {
+        return "failed"
+    }
+    if string_equals(o, "running") == 0 {
+        return "pending"
+    }
+    sp, serr = fs.read("${r}/${node}.spec")
+    if serr != "" {
+        return "pending"
+    }
+    h = workload.get(string_trim(sp), "health")
+    if string_length(h) == 0 {
+        return "up"
+    }
+    hv = list_new()
+    list_add(hv, "exec")
+    list_add(hv, "aeo-${node}")
+    list_add(hv, "sh")
+    list_add(hv, "-c")
+    list_add(hv, h)
+    ho, hst, he = run_capture("podman", hv, null)
+    list_free(hv)
+    if hst == 0 {
+        return "up"
+    }
+    return "pending"
+}
+
+_wl_forget(node: string) {
+    r = _wl_root()
+    if string_length(r) == 0 {
+        return
+    }
+    if fs.exists("${r}/${node}.spec") == 0 {
+        return
+    }
+    _ = fs.unlink("${r}/${node}.spec")
+    _ = fs.unlink("${r}/${node}.state")
+    _ = fs.unlink("${r}/${node}.log")
+    _r1 = fs.remove_tree("${r}/${node}.ctx")
+    _audit_deliver(node, "workload-remove", "declaration and build files removed at undelegate")
+}
+
+// sync(1): everything written so far reaches the disk before the answer goes.
+_flush_disk() {
+    av = list_new()
+    o, st, e = run_capture("sync", av, null)
+    list_free(av)
 }
 
 // A node that is halted keeps nothing that was delivered to it.
@@ -285,7 +583,7 @@ _deliver_forget(node: string) {
         _audit_deliver(node, "deliver-remove-failed", err)
         return
     }
-    _audit_deliver(node, "deliver-remove", "all delivered files removed at halt")
+    _audit_deliver(node, "deliver-remove", "all delivered files removed")
 }
 
 _audit_deliver(node: string, event: string, detail: string) {
@@ -445,6 +743,11 @@ main() {
         if string_equals(sub, "confine") == 1 {
             exit(confine_landlock.launch_from_args(2))
         }
+        if string_equals(sub, "workload-up") == 1 {
+            // the detached half of `delegate` for a declared workload: build
+            // if it must, then run it, and leave the outcome in a state file
+            exit(_workload_up(os.args_get(2)))
+        }
         if string_equals(sub, "audit") == 1 {
             // Verify this host's own audit trail. Exit 1 if the chain is broken.
             ap = _agent_audit_path()
@@ -551,6 +854,9 @@ _dispatch_verb(me: string, token: string, line: string, was_sealed: int) -> stri
     if v == "put-end" {
         return _deliver_end(me, token, line, was_sealed)
     }
+    if v == "workload" {
+        return _workload_take(me, token, line, was_sealed)
+    }
     if v == "boot" {
         // optional per-dispatch kind: `boot <tok> <node> <kind>` (field 3). "" =
         // the agent's AEO_BOOT_KIND default. Lets one agent boot mixed substrates.
@@ -574,6 +880,14 @@ _dispatch_verb(me: string, token: string, line: string, was_sealed: int) -> stri
         println("aeo-agent[${me}]: delegate ${node} (async, backgrounded)")
         transport = config.get("aeo.agent.transport")
         if transport == "http" {
+            // The parent declared what this node IS (`workload`): start exactly
+            // that. Without a declaration, the old stand-in (a stock image with
+            // an agent in it), which proves the tree converges and runs nothing
+            // the composition asked for.
+            if _wl_held(node) == 1 {
+                _wl_fire(node)
+                return protocol.encode_report(token, node, "pending")
+            }
             _fire_child_async(token, node)
             return protocol.encode_report(token, node, "pending")
         }
@@ -583,6 +897,9 @@ _dispatch_verb(me: string, token: string, line: string, was_sealed: int) -> stri
     if v == "status" {
         // Report a child's current state WITHOUT blocking: just check its health.
         // The child's own /health IS the source of truth (up / not-yet).
+        if _wl_held(node) == 1 {
+            return protocol.encode_report(token, node, _wl_status(node))
+        }
         port = _env_or("AEO_PORT_${node}", "9451")
         st = "pending"
         if _child_health(port) == 1 {
@@ -640,6 +957,12 @@ _dispatch_verb(me: string, token: string, line: string, was_sealed: int) -> stri
             ust = "failed"
         }
         _deliver_forget(node)
+        _wl_forget(node)
+        // The parent may power this guest off the moment it has the answer
+        // (a kvm halt is a kill). What was just removed, and the audit entry
+        // saying so, must be on disk first: on real KVM they were still in the
+        // page cache and were lost.
+        _flush_disk()
         return protocol.encode_report(token, node, ust)
     }
     if v == "halt" {

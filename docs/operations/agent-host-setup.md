@@ -281,6 +281,41 @@ started by `delegate` reading its file at `/aeo/delivered` and failing to
 write there. **Not proven**: any second host, arm64, musl, and a real guest's
 agent (the runner's own route to one needs a VM, which this box does not have).
 
+### Running what a nested node declares (`workload`)
+
+A container declared inside a VM guest is started by the guest's agent. The
+parent first says what it is, in a sealed frame:
+
+    workload <token> <node> <spec>
+
+`<spec>` is the node's declaration (`lib/workload`): an image, or an inline
+Dockerfile, or a program with a base image; its env; its health command. The
+agent answers `held`, keeps it in `$HOME/.aeo/workload/<node>.spec` (0600, the
+directory 0700; `AEO_WORKLOAD_ROOT` moves it), and audits what was declared
+without any env value. Then:
+
+- `delegate <token> <node>` builds it if it must and runs it as the container
+  `aeo-<node>`, on the guest's own network, with whatever was delivered for
+  the node mounted read-only at `/aeo/delivered`. The start is detached; its
+  log is `<node>.log` beside the declaration.
+- `status <token> <node>` answers `up` only when the container is running and
+  the declared health command exits 0 inside it; `failed` when the build
+  failed or the container has exited; otherwise `pending`.
+- `undelegate <token> <node>` removes the container, the declaration, the
+  build files and what was delivered.
+
+Refused, and audited as `workload-refuse`: an unsealed frame, an agent with no
+token, a field the agent does not know, an env item that is not `NAME=value`,
+a declaration with nothing to run.
+
+With no declaration held, `delegate` still starts the old stand-in (a stock
+image with an agent in it). The runner never relies on that: it refuses the
+node unless the agent took the declaration, or `AEO_AGENT_STANDIN=1` is set.
+
+Proven on linux x86_64, loopback, podman 4.3.1, 2026-12-22
+(`test/workload-live.sh`). **Not proven**: the runner sending it, which needs
+a VM guest.
+
 ---
 
 ## Self-provisioning: the substrate makes itself ready

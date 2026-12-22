@@ -821,20 +821,51 @@ engine fetches, or baking into the guest image.
           agent, so its trail cannot say a delivery was attempted; it is
           counted as bad_key in the attack telemetry only.
         OPEN from case B (bhyve), none written:
-        - C3, THE BIG ONE: on the agent path a nested container is a
-          STAND-IN. `delegate` carries only a name; the guest agent runs
-          AEO_CHILD_IMAGE with an aeo-agent in it. The declared image, env,
-          ports, health and dockerfile are all dropped: db was not redis
-          and app was not the /add service. So today a file can be
-          delivered to a container that is not the workload. The ssh route
-          runs the real workload but cannot take a delivery. Closing this
-          is a protocol change (the node's declaration has to reach the
-          guest's agent) and is the next piece of work for Paul's scenario.
-        - C1: bhyve_up plants no agent in the guest (only kvm builds a
-          seed). M6-ae put one in the disk by hand.
-        - C2: the runner dials a bhyve guest's agent at 127.0.0.1 (kvm's
-          port forward). bhyve should use the guest's ipam address and
-          9450, as proxmox does. A forwarder stood in.
+        - C3, THE BIG ONE: on the agent path a nested container was a
+          STAND-IN. `delegate` carries only a name; the guest agent ran
+          AEO_CHILD_IMAGE with an aeo-agent in it, and the declared image,
+          env, health and dockerfile were all dropped (db was not redis,
+          app was not the /add service).
+          BUILT 2026-12-22 (Paul chose this over letting the ssh route take
+          a delivery), HALF PROVEN:
+          - lib/workload: the node's declaration as one protocol field
+            (image | dockerfile | entrypoint+base+file+interpreter, env,
+            health). spec_workload 8.
+          - agent: sealed verb `workload <tok> <node> <spec>`, kept 0600
+            under $HOME/.aeo/workload (AEO_WORKLOAD_ROOT). `delegate` then
+            builds if it must and runs exactly that as aeo-<node>, on the
+            guest's network, with what was delivered mounted read-only;
+            `status` is up only when the declared health command passes,
+            failed when the build fails or the container exits;
+            `undelegate` removes it all. No env value reaches a shell
+            string, a log or the audit trail. test/workload-live.sh 43, on
+            loopback with real podman (Chromebook, ae 0.986.0).
+          - runner: sends the declaration before every delegate and
+            REFUSES the node if the agent does not take it (an old agent
+            would run the stand-in). AEO_AGENT_STANDIN=1 accepts the
+            stand-in on purpose, with a warning and an audit entry. This
+            half compiles and has NEVER run: it needs a VM.
+          NOT carried to a nested node, on this route or the ssh one:
+          limit{}, constrain{}, attest(), publish(), share(), expose().
+          Nothing refuses them: a nested node that declares a cap runs
+          without it. That is the next honest gap.
+          A private IMAGE still has to be pulled by the guest's podman:
+          deliver() moves files, not images. Pushing an image (a saved
+          tar, loaded by the agent) is not built.
+        - C2, WRITTEN, never run: the runner dials a bhyve guest's agent at
+          the guest's ipam address (port 9450, or AEO_AGENT_PORT_<vm>), for
+          up, status, health and undelegate. kvm keeps its 127.0.0.1
+          forward.
+        - C1, OPEN: bhyve_up plants no agent in the guest (only kvm builds
+          a seed). M6-ae put one in the disk by hand. The natural home is
+          the golden image recipe, since a clone does not re-run cloud-init.
+        - FIXED after the cachyos re-run: the agent runs sync(1) before it
+          answers undelegate and after it places a file. The runner kills
+          qemu about 10 ms after undelegate answers, and the removal and
+          its audit entry were still in the guest's page cache: lost.
+          OPEN: the kvm halt is still a kill, with no guest shutdown first;
+          a failed partial teardown prints "rejected undelegate" and then
+          reports ok.
         - containerfile() on a nested node is silently ignored; dockerfile()
           on the ssh route builds IN THE GUEST; on the agent path nothing
           is built at all (C3).

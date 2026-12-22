@@ -1,0 +1,73 @@
+// The declaration of a nested node as it travels to the agent that starts it.
+import std.spec
+import workload
+import std.string (string_length, string_contains)
+
+main() {
+    fw = spec.init()
+    spec.describe(fw, "workload (a nested node's declaration, as one protocol field)") {
+        spec.it("a value with newlines, spaces and quotes comes back exactly") callback {
+            df = "FROM debian:stable-slim\nRUN echo 'a b' > /x\nCMD [\"sh\",\"-c\",\"sleep 600\"]"
+            s = workload.put("", "dockerfile", df)
+            spec.expect_str(workload.get(s, "dockerfile")).to_equal_str(df)
+            spec.expect_int(string_contains(s, " ")).to_equal(0, "the spec is one protocol field: no space in it")
+        }
+        spec.it("a long value survives the block-wise encoding") callback {
+            v = ""
+            i = 0
+            while i < 500 {
+                v = "${v}line ${i}\n"
+                i = i + 1
+            }
+            s = workload.put("", "entrypoint", v)
+            spec.expect_str(workload.get(s, "entrypoint")).to_equal_str(v)
+        }
+        spec.it("env repeats, in order") callback {
+            s = workload.put("", "image", "docker.io/library/redis:alpine")
+            s = workload.put(s, "env", "REDIS_HOST=10.0.0.11")
+            s = workload.put(s, "env", "MODE=a b,c")
+            spec.expect_int(workload.count(s, "env")).to_equal(2)
+            spec.expect_str(workload.at(s, "env", 0)).to_equal_str("REDIS_HOST=10.0.0.11")
+            spec.expect_str(workload.at(s, "env", 1)).to_equal_str("MODE=a b,c",
+                "a comma inside a value must not split the item")
+            spec.expect_str(workload.at(s, "env", 2)).to_equal_str("")
+            spec.expect_str(workload.valid(s)).to_equal_str("")
+        }
+        spec.it("an empty value adds nothing") callback {
+            s = workload.put("", "image", "x")
+            spec.expect_str(workload.put(s, "health", "")).to_equal_str(s)
+        }
+        spec.it("a spec with nothing to run is refused") callback {
+            s = workload.put("", "env", "A=1")
+            spec.expect_str(workload.valid(s)).to_equal_str("nothing-to-run")
+            spec.expect_str(workload.valid("")).to_equal_str("empty")
+        }
+        spec.it("an unknown key, bad hex, or a bad env name is refused") callback {
+            spec.expect_str(workload.valid("image:78,volume:2f")).to_equal_str("unknown-key",
+                "an agent must not guess at a field it does not know: the node would run without it")
+            spec.expect_str(workload.valid("image:7")).to_equal_str("malformed")
+            spec.expect_str(workload.valid("image:zz")).to_equal_str("malformed")
+            spec.expect_str(workload.valid("image")).to_equal_str("malformed")
+            bad = workload.put(workload.put("", "image", "x"), "env", "--privileged")
+            spec.expect_str(workload.valid(bad)).to_equal_str("bad-env",
+                "an env item becomes an engine argument; it must be NAME=value")
+            bad2 = workload.put(workload.put("", "image", "x"), "env", "9A=1")
+            spec.expect_str(workload.valid(bad2)).to_equal_str("bad-env")
+        }
+        spec.it("the entrypoint's file name cannot be a path") callback {
+            s = workload.put(workload.put("", "entrypoint", "print(1)"), "ep_file", "../../etc/cron.d/x")
+            spec.expect_str(workload.valid(s)).to_equal_str("bad-ep-file")
+            ok = workload.put(workload.put("", "entrypoint", "print(1)"), "ep_file", "app.py")
+            spec.expect_str(workload.valid(ok)).to_equal_str("")
+        }
+        spec.it("the audit summary names what runs and never an env value") callback {
+            s = workload.put("", "image", "docker.io/library/redis:alpine")
+            s = workload.put(s, "env", "PASSWORD=hunter2")
+            s = workload.put(s, "health", "redis-cli ping")
+            m = workload.summary(s)
+            spec.expect_str(m).to_equal_str("from=image docker.io/library/redis:alpine env=1 health=yes")
+            spec.expect_int(string_contains(m, "hunter2")).to_equal(0)
+        }
+    }
+    return spec.run_summary(fw)
+}

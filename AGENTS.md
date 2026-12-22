@@ -230,6 +230,17 @@ lib/deliver/       deliver(src, name): PUSH a file into a node, so an inner node
                    the verbs are refused unsealed or on an agent with no
                    token. Audited on both sides; forgotten at down/halt.
                    `send` and `reply` are RESERVED words (hence push_to).
+lib/workload/      What a NESTED node is, as one protocol field (`key:hex,…`):
+                   image | dockerfile | entrypoint, env, health. `delegate`
+                   carries only a name, so a guest's agent used to start a
+                   STAND-IN (a stock image with an agent in it) and drop the
+                   declaration. The runner now sends `workload <tok> <node>
+                   <spec>` SEALED before every delegate, and REFUSES the node
+                   if the agent does not take it (AEO_AGENT_STANDIN=1 accepts
+                   the stand-in on purpose). The agent keeps it 0600, starts
+                   it detached by re-running itself (`aeo-agent workload-up`),
+                   so no env value passes through a shell string. An unknown
+                   key is REFUSED, never skipped: add a field on both sides.
 lib/secrets/       SEALED values (aeo1 envelope): ciphertext in state/env/logs,
                    plaintext only at the use boundary via resolve(), fail-closed.
                    `aeo secrets keygen|seal|unseal`. NB `seal` is RESERVED —
@@ -450,6 +461,12 @@ Converted: `spec_egress_splice_live`, `spec_driver_loadbalancer_live`,
   hour off (a BST-vs-UTC mix-up on .204) rejects *every* sealed frame as `stale` —
   indistinguishable from an auth failure at a glance. Sync first
   (`sudo date -r <epoch>` / ntpdate) before dispatching. Meta says `stale=N`.
+- **`self` is a reserved word** too (it bit a local in bin/aeo-agent.ae).
+- **A guest can be killed the moment it answers.** A kvm halt is a kill, not a
+  shutdown. An agent verb that removes or records something must `sync`
+  before it replies (`_flush_disk`), or the write is lost with the page
+  cache. Found on real KVM: the container was gone, its delivered files and
+  the audit entry for removing them were not.
 - **Detach properly or the agent dies with the login session.** Linux:
   `systemd-run --user` (+ `loginctl enable-linger`); FreeBSD: `daemon(8)`. A bare
   `setsid … &` can be reaped. On a flaky link, fire long ops **detached +

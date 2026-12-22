@@ -518,6 +518,7 @@ lib/rctl/  lib/pf/     FreeBSD confinement: rctl resource caps + pf network poli
 lib/attest/           image attestation (verify-before-boot, fail-closed; 3 greppable states)
 lib/audit/            tamper-evident hash-chained audit trail (`aeo audit`)
 lib/deliver/          deliver(): push a file into a node (local verified copy, or sealed chunks to an agent)
+lib/workload/         a nested node's declaration, sent sealed to the guest agent that starts it
 lib/run_report/       per-run, per-node record of what an up/down did (`aeo report`); its hash goes in the audit chain
 lib/secrets/          sealed values (`aeo secrets`): ciphertext-throughout, decrypt-at-boundary
 lib/snapshot/  lib/snapshot_linux/   lifecycle ops: ZFS (jail/bhyve) + podman/qemu-img/lxc

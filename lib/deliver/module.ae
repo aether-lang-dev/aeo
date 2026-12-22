@@ -44,7 +44,7 @@ exports (
     name_ok, chunk_size, aad, in_node_dir, root, node_dir,
     entry, entry_src, entry_name, entries_count, entries_at,
     file_sha256, place_local, forget,
-    push_to,
+    push_to, sealed_command,
     receive_begin, receive_chunk, receive_end,
     report_state
 )
@@ -439,17 +439,40 @@ _post_sealed(base: string, token: string, line: string) -> (string, string) {
     if string_length(frame) == 0 {
         return "", "could not seal the command"
     }
+    // The frame goes from a 0600 temporary file, not curl's argv: an argument
+    // is capped near 128 KB, and a declared workload (a Dockerfile, a program)
+    // can be longer than that once sealed.
+    tmp, terr = fs.make_temp_file("", "aeo-frame")
+    if terr != "" {
+        return "", "cannot make a temporary file for the sealed command"
+    }
+    fn = string_length(frame)
+    fb = bytes.new(fn)
+    fi = 0
+    while fi < fn {
+        bytes.set(fb, fi, string_char_at(frame, fi))
+        fi = fi + 1
+    }
+    bytes.set_length(fb, fn)
+    fwerr = fs.write_binary(tmp, bytes.view(fb)[0..fn])
+    if fwerr != "" {
+        _ = fs.unlink(tmp)
+        return "", "cannot write the sealed command"
+    }
     av = list_new()
     list_add(av, "-sS")
     list_add(av, "--max-time")
     list_add(av, "120")
     list_add(av, "-X")
     list_add(av, "POST")
-    list_add(av, "--data")
-    list_add(av, frame)
+    list_add(av, "-H")
+    list_add(av, "Expect:")
+    list_add(av, "--data-binary")
+    list_add(av, "@${tmp}")
     list_add(av, "${base}/dispatch")
     out, status, err = run_capture("curl", av, null)
     list_free(av)
+    _ = fs.unlink(tmp)
     if err != "" {
         return "", "curl did not run"
     }
@@ -467,6 +490,14 @@ _post_sealed(base: string, token: string, line: string) -> (string, string) {
         return "", "the answer did not open (${oerr})"
     }
     return plain, ""
+}
+
+// One sealed command to the agent at `base`, and its opened answer. For a
+// caller outside this module (the runner's `workload`): same frame, same
+// refusal handling as put-begin and put-end.
+sealed_command(base: string, token: string, line: string) -> (string, string) {
+    rep, err = _post_sealed(base, token, line)
+    return rep, err
 }
 
 // POST one sealed chunk (already on disk as ciphertext) to /put.

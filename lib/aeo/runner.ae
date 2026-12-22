@@ -54,6 +54,7 @@ import run_report
 import scrub
 import secrets
 import deliver
+import workload
 import std.intarr
 import resource (set_state, get_state, STATE_DOWN, STATE_BOOTING, STATE_UP, STATE_FAILED)
 import host (family, profile)
@@ -1018,6 +1019,113 @@ _deliver_agent(nm: string, k: string, base: string, tok: string) -> string {
     return ""
 }
 
+// The address of the resident agent in guest `host`, "" if it has none yet.
+//   proxmox_vm  the guest's LAN address (the PVE guest agent reports it)
+//   bhyve       the guest's ipam address: there is no port forward, the
+//               guest is on the host's bridge (it was dialled at 127.0.0.1,
+//               kvm's forward, and never answered; found on GhostBSD)
+//   kvm         the host-side forward on 127.0.0.1
+_agent_base(host: string) -> string {
+    hk = compose.get_kind(host)
+    prt = string_from_int(_agent_port(host))
+    if hk == "proxmox_vm" {
+        gip = driver_proxmox.guest_ip(host)
+        if string_length(gip) == 0 { return "" }
+        return "http://${gip}:${prt}"
+    }
+    if hk == "bhyve" {
+        bip = ipam.resolve_ip(compose.get_system(host), host)
+        if string_length(bip) == 0 { return "" }
+        return "http://${bip}:${prt}"
+    }
+    return "http://127.0.0.1:${prt}"
+}
+
+// What node `nm` IS, for the agent that will start it: the same fields the
+// ssh route carries into a guest (image / dockerfile / entrypoint, env with
+// node names resolved to guest addresses), plus its health command.
+_workload_spec(nm: string) -> string {
+    sp = ""
+    ep = compose.get_entrypoint(nm)
+    if string_length(ep) > 0 {
+        gbase = compose.get_base(nm)
+        if string_length(gbase) == 0 {
+            gbase = compose.entrypoint_lang_base(nm)
+        }
+        sp = workload.put(sp, "entrypoint", ep)
+        sp = workload.put(sp, "base", gbase)
+        sp = workload.put(sp, "ep_file", compose.entrypoint_lang_file(nm))
+        sp = workload.put(sp, "ep_run", compose.entrypoint_lang_run(nm))
+    } else {
+        df = compose.get_dockerfile(nm)
+        if string_length(df) > 0 {
+            sp = workload.put(sp, "dockerfile", df)
+        } else {
+            sp = workload.put(sp, "image", compose.get_image(nm))
+        }
+    }
+    sp = workload.put(sp, "health", compose.get_health(nm))
+    rest = compose.get_env(nm)
+    while string_length(rest) > 0 {
+        pair = rest
+        c = string_index_of(rest, ",")
+        if c >= 0 {
+            pair = string_substring(rest, 0, c)
+            rest = string_substring(rest, c + 1, string_length(rest))
+        } else {
+            rest = ""
+        }
+        eq = string_index_of(pair, "=")
+        if eq > 0 {
+            k = string_substring(pair, 0, eq)
+            v = _guest_addr_of(string_substring(pair, eq + 1, string_length(pair)))
+            sp = workload.put(sp, "env", "${k}=${v}")
+        }
+    }
+    return sp
+}
+
+// Before `delegate`: tell the guest's agent what the node is, sealed. An agent
+// that does not take it would start a STAND-IN (a stock image with an agent
+// in it) and drop everything declared, so that is a refusal, not a warning.
+// AEO_AGENT_STANDIN=1 accepts the stand-in on purpose (an old guest agent, or
+// a test of the tree's shape only).
+_workload_send(nm: string, k: string, base: string, tok: string) -> string {
+    sp = _workload_spec(nm)
+    why = workload.valid(sp)
+    if why == "nothing-to-run" {
+        return "aeo: [${nm}] REFUSED — a container in guest '${compose.get_host(nm)}' has no entrypoint(), dockerfile() or image()"
+    }
+    if why == "" {
+        if compose.get_containerfile(nm) != "" {
+            why = "containerfile() is not carried into a guest; use dockerfile() or image()"
+        }
+    }
+    if why != "" {
+        _ = audit.record(nm, k, "workload-refuse", _kept(nm, why))
+        return "aeo: [${nm}] REFUSED — its declaration cannot be sent to the guest's agent: ${why}"
+    }
+    rep, err = deliver.sealed_command(base, tok, "workload ${tok} ${nm} ${sp}")
+    st = ""
+    if err == "" {
+        st = deliver.report_state(rep)
+        if st != "held" {
+            err = "the agent answered ${st}"
+        }
+    }
+    if err != "" {
+        if string_length(_envc("AEO_AGENT_STANDIN")) > 0 {
+            println("aeo: [${nm}] WARNING the guest's agent did not take the declared workload (${err}); AEO_AGENT_STANDIN is set, so a STAND-IN container will run instead of it")
+            _ = audit.record(nm, k, "workload-standin", _kept(nm, err))
+            return ""
+        }
+        _ = audit.record(nm, k, "workload-refuse", _kept(nm, err))
+        return "aeo: [${nm}] REFUSED — the agent at ${base} did not take the declared workload: ${err}. (An agent older than this verb would start a stand-in container, not what was declared. AEO_AGENT_STANDIN=1 accepts that.)"
+    }
+    _ = audit.record(nm, k, "workload", "${workload.summary(sp)} route=agent")
+    return ""
+}
+
 _deliver_forget_all() {
     n = compose.count()
     i = 0
@@ -1179,6 +1287,10 @@ driver_up(nm: string, k: string) -> string {
                 if dperr != "" {
                     return dperr
                 }
+                wlerr = _workload_send(nm, k, base, gtok)
+                if wlerr != "" {
+                    return wlerr
+                }
                 return driver_vm.agent_delegate_fire(base, host, nm, gtok)
             }
             // AGENT PATH (containment-correct): when enabled, aeo does NOT reach
@@ -1190,11 +1302,19 @@ driver_up(nm: string, k: string) -> string {
             if _agent_path_on() == 1 {
                 tok = _agent_token(host)
                 prt = _agent_port(host)
-                dperr = _deliver_agent(nm, k, "http://127.0.0.1:${string_from_int(prt)}", tok)
+                abase = _agent_base(host)
+                if string_length(abase) == 0 {
+                    return "aeo: nested '${nm}' — guest '${host}' has no address for its agent"
+                }
+                dperr = _deliver_agent(nm, k, abase, tok)
                 if dperr != "" {
                     return dperr
                 }
-                return driver_vm.agent_delegate(host, nm, tok, prt)
+                wlerr = _workload_send(nm, k, abase, tok)
+                if wlerr != "" {
+                    return wlerr
+                }
+                return driver_vm.agent_delegate_at(abase, host, nm, tok)
             }
             // the host VM's ipam-resolved IP (same binding bhyve_up used) — so
             // the container path ssh's to the right guest, not a hardcoded .50.
@@ -1462,7 +1582,11 @@ _driver_down_kind(nm: string, k: string) -> string {
             }
             if _agent_path_on() == 1 {
                 if dhk == "kvm" || dhk == "bhyve" {
-                    return driver_vm.agent_undelegate_at("http://127.0.0.1:${string_from_int(_agent_port(dh))}", dh, nm, _agent_token(dh))
+                    dbase = _agent_base(dh)
+                    if string_length(dbase) == 0 {
+                        return "aeo: nested '${nm}' — guest '${dh}' has no address for its agent"
+                    }
+                    return driver_vm.agent_undelegate_at(dbase, dh, nm, _agent_token(dh))
                 }
             }
             if dhk == "bhyve" {
@@ -1503,7 +1627,9 @@ driver_probe(nm: string, k: string, health: string) -> int {
                 return driver_vm.agent_status_at(pbase, nm, ptok)
             }
             if _agent_path_on() == 1 {
-                return driver_vm.agent_status(phost, nm, _agent_token(phost), _agent_port(phost))
+                sbase = _agent_base(phost)
+                if string_length(sbase) == 0 { return 0 }
+                return driver_vm.agent_status_at(sbase, nm, _agent_token(phost))
             }
             // ssh path (the default): ask the guest's own podman, at the host
             // VM's ipam address (the binding bhyve_up booted it with).
@@ -1527,6 +1653,10 @@ driver_probe(nm: string, k: string, health: string) -> int {
         if string_length(bh) == 0 {
             if _agent_path_on() == 0 {
                 bh = "nc -z -w2 ${ipam.resolve_ip(compose.get_system(nm), nm)} 22 >/dev/null 2>&1"
+            } else {
+                // agent path: the guest is up once its resident agent answers,
+                // at the guest's own address (no port forward on bhyve)
+                bh = "curl -fsS --max-time 3 ${_agent_base(nm)}/health >/dev/null 2>&1"
             }
         }
         return driver_vm.probe("bhyve", nm, bh)

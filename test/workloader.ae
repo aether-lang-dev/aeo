@@ -1,0 +1,33 @@
+// test/workloader.ae — the sender half of `workload`, as a tool for the live
+// test: build a declaration and send it sealed to an agent.
+//
+//   workloader <base> <token> <node> <key> <value> [<key> <value> ...]
+//   keys: image dockerfile entrypoint ep_file ep_run base health env
+//   prints "OK <state>" or "ERR <why>"
+import std.os
+import workload
+import deliver
+import std.string (string_length)
+
+main() {
+    n = os.args_count()
+    if n < 6 {
+        println("usage: workloader <base> <token> <node> <key> <value> ...")
+        return 2
+    }
+    sp = ""
+    i = 4
+    while i + 1 < n {
+        sp = workload.put(sp, os.args_get(i), os.args_get(i + 1))
+        i = i + 2
+    }
+    tok = os.args_get(2)
+    node = os.args_get(3)
+    rep, err = deliver.sealed_command(os.args_get(1), tok, "workload ${tok} ${node} ${sp}")
+    if err != "" {
+        println("ERR ${err}")
+        return 1
+    }
+    println("OK ${deliver.report_state(rep)}")
+    return 0
+}
