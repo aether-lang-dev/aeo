@@ -904,3 +904,129 @@ and so is the ae-x64 build dir. Kept on cachyos: the Debian image,
 `base-podman.qcow2`, the agents (`aeo-agent-new` is now bc7dbe2,
 `aeo-agent-old` be148f9), the compositions `good.ae`, `badhealth.ae` and
 `exits.ae`, and the logs.
+
+## Case B round 3 (f3cbcc0)
+
+The box was ghostbsd again: FreeBSD 15.1, vm-bhyve, pf, uplink `ue0`
+(192.168.0.144), on 2026-12-22, against aeo `f3cbcc0`. The run used
+`examples/silly_addition_bhyve_podman_deliver.ae`, unchanged.
+
+The setup was the same as in the earlier rounds, except for three things:
+- The guest agent was rebuilt at f3cbcc0 on ae-x64 and baked in by hand
+  (C1 is still not written).
+- A THIRD guest, `dlv_probe_vm` at 172.16.0.233, was made from the same
+  jammy image. It is not in the composition, so it has no pf anchor.
+- For W2, a scratch composition with one `dockerfile()` container in
+  `dlv_python_vm` was added. It is not committed.
+
+Cleanup was the same as before:
+- a BE `aeo-deliver-pre3` and a 60-minute timed flush of my anchors;
+- the diagnostic `match log` rules went in my own anchor `aeo/dlv_diag` and
+  were flushed afterwards;
+- all three VMs and their datasets were destroyed and my anchor files
+  deleted;
+- the timer was killed by PID, the BE destroyed and the lab dirs removed.
+
+aeo-base, aeo-fbsd, tap0, tap1, the NICs, ipfw and the main ruleset were
+not touched. The captures are on the Mac in
+`~/Mini3/claude-scratch/aeo-bhyve-deliver/round3/`.
+
+### Results
+
+1. **The generated pf text alone: PASS.** The anchors loaded block, block,
+   pass, with no `quick`. `/add/2/3` gives 5 and `/add/40/2` gives 42, and
+   redis holds `add:2:3` and `add:40:2`. The counters before and after:
+
+   | anchor | rule | packets / states |
+   |---|---|---|
+   | aeo/dlv_db_vm | `pass in … from .232 to .231 port 6379` | 20 / 2 → 70 / 7 |
+   | aeo/dlv_python_vm | `pass out … from .232 to .231 port 6379` | 20 / 2 → 70 / 7 |
+   | aeo/dlv_python_vm | `pass in … to .232 port 8080` | 0: the host's curl is never `in` (see below) |
+
+   The delivered `app.py` is there again, with the same sha256.
+2. **A third guest is blocked from db_vm:6379: PASS, for TCP.**
+   - `dlv_probe_vm` tried `/dev/tcp/172.16.0.231/6379` three times, and was
+     BLOCKED each time.
+   - db's `block drop in … to 172.16.0.231` rose from 0 to 6, then to 9
+     (one SYN plus retries each time). The python guest's pass rule did not
+     move.
+   - **UDP and ICMP are not blocked**, because every rule is
+     `proto tcp`. From the probe, `nc -u 172.16.0.231 6379` reached db,
+     which answered `ICMP port unreachable`, and `ping 172.16.0.231` was
+     answered.
+3. **down removes both containers on podman 3.4.4, and says so: PASS.**
+   - The run reports `app` and `db` `gone (verified …)`, `down ok` in
+     2.8 s, with no `down failed` and no token in the logs.
+   - Each guest was booted again afterwards:
+     - `podman ps -a` is empty;
+     - `/root/.aeo/workload` and `/root/.aeo/delivered` are empty;
+     - the audit has `deliver-remove` and `workload-remove`, and the chain
+       is INTACT.
+   - The declared images (redis:alpine, the prebuilt silly-add,
+     python:3-alpine) stay, as they should.
+   - Cosmetic: for an `image()` node the agent still runs `podman rmi
+     localhost/aeo-wl-<node>`, and the journal says `Error:
+     localhost/aeo-wl-app:latest: image not known`.
+
+   **W2: PASS.** An inline `dockerfile()` node (`w2app`, FROM
+   python:3-alpine) was built in the guest as `localhost/aeo-wl-w2app` and
+   served 200 on 8090. After `aeo down` (`gone`, `down ok`) and a reboot,
+   the container is gone, `aeo-wl-w2app` is gone, and the base image
+   `python:3-alpine` stays.
+4. **Refusals: none in the bhyve examples.** Their nested containers declare
+   `image`, `env`, `health`, `expose`, `depends` and `deliver`. None of
+   these is on `_workload_uncarried`'s list (runner.ae:1056), and `aeo up`
+   was not refused. **`expose()` is still dropped silently**: it is not on
+   the list either, and `--network host` makes the port reachable anyway.
+
+### Packet path on the bhyve host (P2 facts, no fix)
+
+These come from `pflog0` with `match log` rules in my own anchor (which
+changed no verdicts), `tcpdump -Q in/out` on the probe's `tap2` and on
+`vm-aeonat`, and `tcpdump` on `ue0`. The sysctls were
+`net.link.bridge.pfil_member=1`, `pfil_bridge=0`, `pfil_onlyip=1` and
+`pfil_local_phys=0`.
+
+pflog only shows a packet that is evaluated against rules: the first packet
+of a flow, or every packet that has no state.
+
+- **A guest reaching the internet (TCP 53 and 443, UDP 53, ICMP echo, all
+  the same):**
+  - pf sees it **`in on vm-aeonat`**, the bridge interface, with the
+    guest's own source (`172.16.0.233.35860 > 1.1.1.1.443`).
+  - pf never evaluates it on the guest's tap, although tcpdump sees the
+    frame `in` on tap2. It is addressed to the bridge's MAC, i.e. routed by
+    the host, and with `pfil_local_phys=0` that is filtered on the bridge
+    interface only.
+  - Then pf sees it **`out on ue0` already translated**:
+    `192.168.0.144.35860 > 1.1.1.1.443`. That is in pflog and on the
+    wire, so filter rules on the uplink see the host's address, never
+    172.16.0.x.
+  - Replies are seen **`out on vm-aeonat`** with the guest's address
+    restored (`1.1.1.1.443 > 172.16.0.233`).
+  - This is why `block out … from $vm` never matches internet egress:
+    - on vm-aeonat the guest's packet is `in`;
+    - on ue0 it no longer carries $vm.
+
+    A rule that would match is `block in on vm-aeonat from $vm` (or
+    `block in from $vm`), before NAT.
+- **Guest to guest (bridged, never routed):**
+  - pf sees it **`in on <source tap>`** (`in on tap2`), then
+    **`out on <destination tap>`** (`out on tap4`), and never on
+    vm-aeonat.
+  - The TCP SYN from the probe to db:6379 stopped at `in on tap2`, on
+    db's `block drop in … to .231`; no `out on tap4` followed.
+  - UDP and ICMP went `in on tap2` and `out on tap4`, and the reply came
+    `out on tap2`.
+- **The host to a guest (22, the agent's 9450, ICMP echo):**
+  - pf sees it **`out on vm-aeonat`** from `172.16.0.1`, and not on the
+    tap, although tcpdump shows the frame leaving on tap2. That is the same
+    `pfil_local_phys=0` effect.
+  - The guest's replies ride the state.
+  - This is why `ingress(8080)`'s `pass in … to $vm port 8080` counts 0
+    for the host's curl, and why `block drop in … to $vm` never stops the
+    host reaching 22 or 9450. Only another guest's traffic is `in` (on
+    its tap).
+- **The same directions held for TCP, UDP and ICMP.** What differs is that
+  the generated rules are `proto tcp` only, so UDP and ICMP are not
+  filtered on any path.

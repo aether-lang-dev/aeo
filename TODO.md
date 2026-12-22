@@ -867,6 +867,23 @@ engine fetches, or baking into the guest image.
               not-up once the declaration is forgotten, container or not.
             - D4 workloads live in the agent unit's cgroup: restarting the
               agent stops them; the C1 unit wants KillMode=process.
+            RE-RUN at f3cbcc0 on GhostBSD bhyve (REPLY "Case B round 3"):
+            P1 FIXED for TCP with the generated text alone (block, block,
+            pass): /add 2+3=5, pass counters 70 packets / 7 states, and a
+            third guest's SYN to db:6379 is blocked (db's block-in counter
+            0 -> 9). UDP and ICMP from that guest still reach db (rules are
+            tcp only). D1/D2/D3 FIXED on podman 3.4.4: both containers
+            removed, `gone` true, no token in any log; W2 the built
+            aeo-wl-<node> image removed, base kept. Nothing in the bhyve
+            examples is refused; expose() is still dropped silently.
+            P2 facts (pflog + tcpdump, pfil_local_phys=0): a guest's
+            internet traffic is evaluated `in on vm-aeonat` with its own
+            address, never on its tap, then `out on ue0` already NATed to
+            the host's address; guest-to-guest is `in on <src tap>` /
+            `out on <dst tap>`; host-to-guest (22, 9450, ICMP) is `out on
+            vm-aeonat`. So `block out from $vm` cannot see internet egress;
+            `block in on vm-aeonat from $vm` (pre-NAT) would. TCP, UDP and
+            ICMP take the same path.
             RUN 2026-12-22 on cachyos KVM (Debian 12 guest, podman 4.3.1;
             REPLY "Case A: declared workload"): an inline dockerfile() was
             built IN THE GUEST and run as aeo-aeodpctr (`localhost/aeo-wl-…`,
