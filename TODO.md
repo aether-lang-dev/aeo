@@ -710,7 +710,9 @@ engine fetches, or baking into the guest image.
       - the RUNNER's agent route (`_deliver_agent`, before a `delegate` to a
         guest's agent in a proxmox_vm, or kvm/bhyve with AEO_AGENT_PATH=1)
         RAN on cachyos KVM 2026-12-22, only with workarounds for B1-B2
-        below; proxmox and bhyve not run.
+        below; RAN on GhostBSD bhyve the same day (REPLY "Case B"), only
+        with the guest agent planted by hand and a 127.0.0.1 forwarder
+        (C1, C2 below); proxmox not run.
       - musl, and the Pi fleet: not run.
       - READ FROM THE CODE 2026-12-22, not run: the runner NEVER sends
         `halt` (protocol.encode_halt has no caller in lib/ or bin/). On the
@@ -751,6 +753,26 @@ engine fetches, or baking into the guest image.
         - B5 a re-deliver during that undelegate loses its node dir:
           `cannot-place`.
         Old agent (d2b52a7): undelegate "did not answer" in 1 s, as meant.
+        RUN 2026-12-22 on GhostBSD bhyve (jammy guests, FreeBSD 15.1 host
+        orchestrating, `examples/silly_addition_bhyve_podman_deliver.ae`,
+        REPLY "Case B"): `aeo up` ok, `app` reads `/aeo/delivered/app.py`
+        (sha256 matches, read-only, root in the container cannot write),
+        guest audit `deliver` with the sha256, chain INTACT; a wrong token
+        is REFUSED and nothing starts. `aeo down` on bhyve DOES send
+        undelegate (bhyve is the one guest kind `_engine_downable` exempts):
+        the container and its files are gone and `deliver-remove` audited,
+        but B4 makes every undelegate (3/3) read "did not answer" first.
+        Open from it:
+        - C1 `bhyve_up` plants no agent (only `_up_kvm` seeds one).
+        - C2 the runner dials a bhyve guest's agent at 127.0.0.1 (kvm's
+          hostfwd); bhyve needs the guest's ipam IP, as proxmox does.
+        - C3 on the agent path every nested container is a stand-in:
+          `delegate` carries only the name, the guest agent runs
+          AEO_CHILD_IMAGE (debian:stable-slim) with aeo-agent in it, so
+          image/env/expose/health/dockerfile/containerfile are dropped.
+        - a nested container's dockerfile() builds IN THE GUEST on the ssh
+          seam (driver_vm.guest_container_up); containerfile() is not passed
+          to a nested node at all.
       - multi-hop was looked at (M6-ae's note, 2026-12-22) and NOT started:
         there is nothing for it to ride on. The runner brings up two levels
         (guest, container in guest); the child's agent is started with

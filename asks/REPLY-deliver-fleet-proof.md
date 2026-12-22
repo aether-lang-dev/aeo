@@ -372,3 +372,181 @@ In `~/aether-lab/aeo-deliver-proof/`, for re-runs:
 
 No VM, unit, port, container, tap or `/tmp/aeo-seed-aeodpvm*` is left. (User
 NIC only; no taps were made.)
+
+## Case B: GhostBSD bhyve -> podman (9f07f11)
+
+ghostbsd (FreeBSD 15.1-RELEASE-p6 amd64, vm-bhyve, pf), 2026-12-22, aeo
+`9f07f11` synced with `aelane`. The front door was built there with the lab
+tree's ae 0.1016.0. The shape is the one Paul asked for: the FreeBSD host runs
+`aeo up`, which starts bhyve Linux VMs, with a podman container in each,
+orchestrated from the host itself.
+
+The composition is `examples/silly_addition_bhyve_podman_deliver.ae`. It is
+the original bhyve example with:
+- `deliver(<app.py>, "app.py")` added to the `app` container;
+- the VMs renamed `dlv_db_vm` and `dlv_python_vm`;
+- the declarative tap grants pointed away from tap0/tap1, which belong to
+  the running aeo-base and aeo-fbsd.
+
+The original example is unchanged. The run environment:
+- `AEO_AGENT_PATH=1`;
+- `AEO_TOKEN_<vm>` set to a random token per VM;
+- `AEO_AGENT_PORT_<vm>` set to 19461/19462;
+- `AEO_LINUX_AUTOINSTALL=0`;
+- `--no-supervisor`.
+
+**Guests.** Each VM was made by hand from the jammy cloud image already in
+`/zroot/vm/.img`, with `vm create -t linux-nat … -s 8G` and a cloud-init that
+installs podman. The guest agent was built on ae-x64 at 9f07f11 (ae
+0.1002.0, glibc 2.35, links libssl.so.3). It was planted offline into the
+disk as a systemd unit, with `HOME=/root`, the per-VM token and
+`AEO_BIND=0.0.0.0`, using the same mdconfig + fuse-ext2 route as
+`test/patch-static-ip.sh`. That script then gave the guest its static IP.
+
+Each guest was booted once, so cloud-init installed podman 3.4.4, then
+`podman pull debian:stable-slim` ran inside it. After that the VM was
+stopped. The ipam file `.aeo/silly_addition_cache.ips` was pre-written with
+.231 and .232, away from aeo-base's .50. A 127.0.0.1 TCP forwarder (python3,
+already on the box) took 19461 and 19462 to each guest's :9450, as a stand-in for
+kvm's hostfwd (see C2).
+
+Nothing was downloaded to or installed on the host, and no NIC or the
+aeonat switch was touched. The BE `aeo-deliver-pre` was taken first, and
+pf flushes of my two anchors were set on a 60-minute timer. Afterwards:
+- the VMs and datasets were destroyed;
+- the taps (tap2/tap3, made by vm-bhyve) went with them;
+- the anchors were empty after `down`, and I deleted my
+  `/etc/pf.anchors/aeo-dlv_*` files;
+- the timer and the forwarder were killed by PID;
+- the BE was destroyed;
+- the lab dirs were removed. aeo-base and aeo-fbsd were not touched.
+
+### Results
+
+1. **aeo up: PASS** (`up ok`, 29.7 s, both guests pre-warmed). pf loaded
+   `aeo/dlv_db_vm` and `aeo/dlv_python_vm` before start, both VMs came up,
+   then `db`, then `app`. In the python guest:
+   - `podman exec aeo-app sha256sum /aeo/delivered/app.py` gives
+     `38f4e886…0b4b3e2857`, the source's sha256.
+   - The file is `-r--r--r--` in a 0700 dir. Writing it and creating
+     beside it are both refused, though the container runs as root: the
+     mount is `rw=false`.
+   - The guest agent's audit has `deliver name=app.py bytes=958
+     sha256=38f4e886… at=/root/.aeo/delivered/app/app.py`, and `aeo-agent
+     audit` says INTACT.
+   - The host audit has the same sha256 with `route=agent`.
+2. **Wrong token: PASS.** `AEO_TOKEN_dlv_python_vm` was set to a wrong
+   value:
+   ```
+   aeo: [app] up failed: aeo: [app] REFUSED — deliver(): agent at http://127.0.0.1:19462 did not take put-begin: refused (unauthorized)
+   ```
+   - The host audit has `deliver-refuse`, and the partial tree was torn
+     down.
+   - Nothing was started for `app`.
+3. **aeo down: the guest side PASSES, the report is wrong (B4, on bhyve).**
+   Unlike kvm (B3), bhyve reaches `driver_down`, so undelegate IS sent. In
+   the guest (journal, then the disk on a later boot):
+   - `aeo-app` was stopped at +10.55 s and removed at +10.67 s;
+   - `/root/.aeo/delivered/app` is gone;
+   - the audit has `deliver-remove`, and the chain is INTACT.
+
+   The runner's curl gives up at 10 s, so it prints:
+   ```
+   aeo: [app] down failed: aeo: guest 'dlv_python_vm' agent did not answer undelegate 'app' (an agent older than this verb answers nothing)
+   aeo: [app] gone (verified within without window)
+   ```
+   The run report says `down ok`, with `app` and `db` `stopped` and the
+   error kept as the detail, and both VMs `halted`. It happened 3 times out
+   of 3: `app` once, and `db` in both downs. The VM is stopped after its
+   children, so the order is right. Only the timeout is wrong.
+
+### Obstacles hit
+
+- (a) **Hit.** The ssh seam refuses deliver(), so AEO_AGENT_PATH=1 was used.
+  This is the first run of that path on bhyve. Two things it needs are not
+  there for bhyve; see C1 and C2. I stood in for both outside aeo's code.
+- (b) **Hit, as expected.** The agent was built on ae-x64 and copied over.
+  It also runs unchanged inside the debian:stable-slim child (glibc 2.41).
+- (c) **Not hit.** pf is enabled and already NATs 172.16.0.0/24, and aeo
+  loads its rules into its own `aeo/<vm>` anchors. ipfw is not loaded. aeo
+  only preflights it: `pf.ipfw_conflict` reads `net.inet.ip.fw.enable`, and
+  it changes ipfw only with `AEO_IPFW_OFF=1`. It printed nothing here. No
+  ipfw assumption was met.
+
+### Changes needed (described, not made)
+
+- **C1. `bhyve_up` plants no agent.** Only `_up_kvm` calls
+  `build_agent_seed` (lib/driver_vm/module.ae, around 1421-1439). With
+  AEO_AGENT_PATH=1, `bhyve_up` (around line 550) just returns after `vm
+  start`, and nothing puts an aeo-agent in the guest.
+  - Change: `_bhyve_provision`/`bhyve_up` should plant the agent as well.
+    Either use a user-data runcmd like `build_agent_seed`'s on vm-bhyve's
+    own `-C -u` seed (the binary needs a carrier: a write_files b64, or a
+    second ISO), or copy it offline into the disk the way
+    `_apply_static_ip` already writes netplan.
+  - Give it `HOME=/root`, or `AEO_DELIVER_ROOT`/`AEO_AUDIT` (case A's B2),
+    and start it as a unit, so it survives the suspend/start cycle.
+- **C2. The runner dials a bhyve guest's agent at 127.0.0.1.** That is
+  right for kvm's hostfwd, but a bhyve guest is on the aeonat bridge at its
+  ipam address, with no forward. The places that do this:
+  - lib/aeo/runner.ae:1177 (`_deliver_agent`);
+  - :1181 (`driver_vm.agent_delegate`, which hardcodes
+    `http://127.0.0.1:<port>`, driver_vm:632);
+  - :1449 (undelegate);
+  - driver_vm `probe` -> `_agent_health` (:370) and `agent_status`.
+  - Change: for `bhyve`, use `http://${ipam.resolve_ip(system, host)}:9450`
+    the way the proxmox branch uses the guest IP (`agent_delegate_fire` /
+    `agent_undelegate_at`, :1442). The bhyve probe then needs the IP
+    passed in (it gets only `res_name` now).
+- **C3. Every nested container on the agent path is a stand-in.**
+  `delegate` carries only the child's name (`protocol.encode_delegate`,
+  lib/protocol:57). The guest agent then runs `AEO_CHILD_IMAGE` (default
+  debian:stable-slim) with `aeo-agent` as its command
+  (bin/aeo-agent.ae:1209-1211, and `_fire_child_async` :1142).
+  - So here `db` was not redis and `app` was not the /add service.
+    `image()`, `env()`, `expose()`, `health()`, `dockerfile()` and
+    `containerfile()` are all dropped. The example's smoke/suite specs
+    could not pass on this path.
+  - deliver() did not depend on any of that, so it is still proven.
+  - Change: `delegate` has to carry the child's spec (image, command, env,
+    ports), and the agent has to run that. This is a protocol change.
+- **B4 (case A), confirmed on bhyve.** The child's PID 1 ignores SIGTERM,
+  so `_child_remove` (bin/aeo-agent.ae:1164) takes about 10.6 s. That is
+  past `_agent_post`'s `curl --max-time 10` (lib/driver_vm/module.ae:792).
+  Case A's change fixes it: `podman rm -f -t 0` or `--init`, or a longer
+  timeout for undelegate. The message "an agent older than this verb"
+  misleads when the agent did the work, and is then followed by "gone".
+- Minor:
+  - `_deliver_forget` writes `all delivered files removed at halt` on the
+    undelegate path too (bin/aeo-agent.ae:288), and undelegate itself is not
+    audited in the guest.
+  - Without a VM to start from, `bhyve_up` clones `aeo-base@golden` when
+    the recipe names no target (driver_vm:516). An image name with no
+    recipe would therefore silently start from another VM's golden
+    snapshot. The example's default image (`ubuntu-24.04-minimal+podman`)
+    would `vm img`-download Noble when its golden is absent.
+  - pf does not stop the host reaching the guest's :9450, though
+    `dlv_python_vm` declares `ingress(8080)` only. The rules are `block
+    drop in … to $self`, and host-originated packets leave on vm-aeonat
+    outbound. Orchestration needs that, but the policy should say so.
+  - `pf.flush` empties the anchor but leaves `/etc/pf.anchors/aeo-<vm>`.
+    Files from earlier runs (`aeo-db_vm`, `aeo-python_vm`, `aeo-web`) are
+    still there, and I left them alone.
+  - Two concurrent `aeo up`s on one host share `/tmp/aeo-build` unless
+    `AEO_WORK` is set.
+
+### Where does a nested container's dockerfile()/containerfile() build?
+
+- **On the ssh seam (the default for a container in a bhyve guest), in the
+  GUEST.** runner.ae:1192 passes `compose.get_dockerfile(nm)` to
+  `driver_vm.guest_container_up` (lib/driver_vm/module.ae:827). That
+  writes the Dockerfile in the guest and runs `podman build` there
+  (:857, or :854 for `entrypoint()`), all through one `ssh` (:873).
+  - `containerfile()` is NOT passed (runner.ae:1192 has no
+    `get_containerfile`), so on a nested node it is silently ignored. The
+    node runs `image()`, or nothing.
+- **On the agent path (proxmox_vm, or kvm/bhyve with AEO_AGENT_PATH=1),
+  nowhere.** The delegate carries no spec, so no build happens (C3).
+- **For a container on the host itself, on the HOST.**
+  `_container_image` (runner.ae:573-637) calls
+  `driver_linux.build_from_containerfile` or `driver_linux.build`.
