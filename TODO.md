@@ -1125,9 +1125,13 @@ engine fetches, or baking into the guest image.
           fails at once with a reason. PROVEN on loopback (workload-live
           10: `failed:image-absent` in seconds). RUN in a bhyve guest
           2026-12-22: absent -> agent `failed:image-absent` 2 s after
-          pending, but the runner waits out the level window (~2 min)
-          before saying so (OPEN: stop polling on failed:*); present in
-          root's store -> up, pull=never, /add works. Only
+          pending, but the runner waited out the level window (~2 min)
+          before saying so; present in root's store -> up, pull=never,
+          /add works. FIXED in 4dd921b, RE-RUN on GhostBSD the same day:
+          the runner reports db `failed` (not `timeout`) about 1 s after
+          the delegate (call_ms 66, done_ms 1114) and tears down; pf back
+          to baseline. Status's Capsicum row now says bhyve's own sandbox,
+          grants NOT passed. Only
           bhyve hosts set it (the only substrate whose guest policy is
           proven to bite). The recipe cold path that would BUILD a golden
           image (bhyve_realize_cold, _render_unit_writes) has no caller:

@@ -1454,3 +1454,44 @@ sandbox, not aeo's grants. For `dlv_db_vm`'s bhyve (pid 20948, parent
 
 The logs, scratch compositions and run state are in
 `~/Mini3/claude-scratch/aeo-bhyve-deliver/software/keep/`.
+
+## Early stop (4dd921b)
+
+ghostbsd, 2026-12-22, aeo `4dd921b`. Only the runner changed, so the guest
+agent was the f1a0759 build, still baked in by hand. This repeats run 2(a)
+of the previous section:
+- a scratch copy of the example with `suspend(db_vm)` removed;
+- redis:alpine absent from db_vm's store (a fresh guest with podman only).
+
+Safeguards were as before:
+- a BE;
+- a 600 s flush timer on my anchors, armed before `aeo up`;
+- a fresh ssh to the host before disarming.
+
+**Result: PASS.**
+- Polling the agent: `21:12:56 db pending`, then `21:12:57 db
+  failed:image-absent`.
+- The run report has db `outcome: "failed"` (it was `"timeout"`), with
+  `call_ms 66, done_ms 1114`. So the runner saw the failure **about 1 s
+  after the delegate**. Before this change it took the ~2 min level window.
+- The runner then printed:
+  ```
+  aeo: [db] NOT UP — the guest's agent reports it FAILED: its image is not in the guest and the guest may not pull (it is behind a network policy from its first boot). Put the image in the guest's golden image, push it with push_image(), or declare a provisioning phase with suspend()
+  aeo: bring-up failed — tearing down partial tree
+  ```
+- Teardown began at 21:12:57, with `down ok` in 2.5 s.
+- The whole `aeo up` took 56 s, nearly all of it the composition build and
+  the guests' boot.
+- Afterwards the pf state is back to baseline: the main ruleset and NAT
+  rules are identical, and the `aeo` anchor list is identical. The only
+  leftover was aeo's `/etc/pf.anchors/aeo-dlv_db_vm` file (the known
+  leftover), which I removed.
+
+**`aeo status`'s Capsicum row now reads:**
+`cap-drop declared=… supported=yes applied=bhyve's own Capsicum sandbox;
+the declared grants are NOT passed to it verified=not probed`. That
+matches the procstat finding.
+
+**Cleanup:** the VMs, their datasets, the BE and the lab dir were removed.
+aeo-base, aeo-fbsd, tap0, tap1, the NICs, aeonat and ipfw were not
+touched.
