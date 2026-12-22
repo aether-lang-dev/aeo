@@ -669,18 +669,36 @@ engine fetches, or baking into the guest image.
       `delegate` reads its file and cannot write; `aeo up` of a real
       container reads `/aeo/delivered/app.jar` and cannot write, on the plain
       path and through a real `aeo-supervisord`; `aeo down` removes the copy.
+      FLEET (2026-12-22, `asks/REPLY-deliver-fleet-proof.md`): spec 18 on
+      ae-x64, cachyos, ghostbsd (FreeBSD 15.1), the Mac (arm64) and the
+      arm64 Ubuntu container (as non-root). deliver-live all pass on ae-x64
+      (51) and arm64 Linux (28, A6/B SKIP: no podman); A1 1-4 s everywhere.
+      Two hosts: cachyos -> agent on ae-x64, 600 MiB in 108.7 s
+      (~5.8 MB/s, neither side CPU bound: ~90 ms idle per chunk), agent peak
+      RSS 29.8 MB. bwrap local route on cachyos: reads, cannot write or
+      create, `aeo down` removes it.
+      Found there, NOT fixed:
+      - the AUDIT CHAIN FAILS OPEN without `sha256sum` on PATH (it is in
+        /sbin on macOS and FreeBSD): `lib/audit` `_sha` returns "", every
+        entry is written `prev=GENESIS hash=`, a one-entry trail verifies
+        INTACT. deliver-live A4 fails on the Mac and ghostbsd for this.
+      - A6 fails on cachyos: the host-built agent mounted into the child
+        links libssl.so.4 (OpenSSL 4), debian:stable-slim has 3, the child
+        dies at once while the bring-up log says `run-ok`. The test's "cannot
+        write" check then passes vacuously.
+      - spec_deliver's "cannot be opened for writing" fails as root.
       NOT PROVEN / OPEN:
       - the RUNNER's agent route (`_deliver_agent`, before a `delegate` to a
         guest's agent in a proxmox_vm, or kvm/bhyve with AEO_AGENT_PATH=1)
-        compiles and has never run: it needs a VM. The same sender code is
+        compiles and has never run: it needs a VM. No VM image on any lab
+        box; what it takes is in the REPLY. The same sender code is
         what the live test drives through `test/deliverer.ae`.
-      - only loopback, only linux x86_64 glibc: no second host, arm64, musl,
-        FreeBSD or macOS; nothing on the Pi fleet.
+      - musl, and the Pi fleet: not run.
       - one hop. A relay through two agents (host -> VM agent -> container
         agent) is not built: the middle agent places the file and mounts it
         into the child, it does not forward it.
-      - lxc, bwrap, nspawn and kvm take the local route by the same share
-        mechanism but only a podman container was run.
+      - lxc, nspawn and kvm take the local route by the same share
+        mechanism but only podman and bwrap were run.
       - jail, bhyve, proxmox, firecracker, kata and the Windows engines have
         no route and refuse.
       - a host-exec node on a fleet host: the agent takes the file, but
