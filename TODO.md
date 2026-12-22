@@ -713,6 +713,22 @@ engine fetches, or baking into the guest image.
         box; what it takes is in the REPLY. The same sender code is
         what the live test drives through `test/deliverer.ae`.
       - musl, and the Pi fleet: not run.
+      - READ FROM THE CODE 2026-12-22, not run: the runner NEVER sends
+        `halt` (protocol.encode_halt has no caller in lib/ or bin/). On the
+        agent path, `aeo down` of a container nested in a kvm or proxmox_vm
+        guest falls through to the HOST's podman, which has no such
+        container. So the child container, and anything delivered for it,
+        stays in the guest until the VM itself is destroyed. The agent's
+        side is ready (`halt` stops the node and forgets its files, proven
+        on loopback); the runner's down needs to send it. The delivered
+        file's life is bounded by the VM's, not the node's, until then.
+      - multi-hop was looked at (M6-ae's note, 2026-12-22) and NOT started:
+        there is nothing for it to ride on. The runner brings up two levels
+        (guest, container in guest); the child's agent is started with
+        AEO_BOOT_NOOP=1 and starts nothing below itself. For that shape one
+        hop already reaches the final node: the guest's agent places the
+        file and mounts it into the container. A third level is a bring-up
+        feature first, a delivery feature second.
       - one hop. A relay through two agents (host -> VM agent -> container
         agent) is not built: the middle agent places the file and mounts it
         into the child, it does not forward it.
