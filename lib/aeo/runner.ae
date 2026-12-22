@@ -53,6 +53,7 @@ import audit
 import run_report
 import scrub
 import secrets
+import deliver
 import std.intarr
 import resource (set_state, get_state, STATE_DOWN, STATE_BOOTING, STATE_UP, STATE_FAILED)
 import host (family, profile)
@@ -883,6 +884,152 @@ _syscall_flags(nm: string, k: string) -> string {
     return "--security-opt seccomp=${path}"
 }
 
+// ---- deliver(): push a file into a node (lib/deliver) --------------------------
+//
+// Where a LOCAL node's delivered files are kept, under the run directory.
+_deliver_base() -> string {
+    return ".aeo/delivered"
+}
+
+// 1 for a node this host starts itself on a kind whose driver renders a
+// share: the file is copied (digest-checked) and mounted read-only.
+_deliver_local_ok(nm: string, k: string) -> int {
+    if k == "bwrap" { return 1 }
+    if k == "nspawn" { return 1 }
+    if k == "lxc" { return 1 }
+    if k == "kvm" { return 1 }
+    if k == "container" {
+        if string_length(compose.get_host(nm)) > 0 { return 0 }
+        eng = compose.get_engine(nm)
+        if eng == "wslc" { return 0 }
+        if eng == "wsl_podman" { return 0 }
+        return 1
+    }
+    return 0
+}
+
+// 1 for a container nested in a guest whose resident agent the runner
+// dispatches to: the file goes over the sealed channel.
+_deliver_agent_ok(nm: string, k: string) -> int {
+    if k != "container" { return 0 }
+    h = compose.get_host(nm)
+    if string_length(h) == 0 { return 0 }
+    hk = compose.get_kind(h)
+    if hk == "proxmox_vm" { return 1 }
+    if hk == "kvm" { return _agent_path_on() }
+    if hk == "bhyve" { return _agent_path_on() }
+    return 0
+}
+
+_deliver_refuse(nm: string, k: string, why: string) -> string {
+    _ = audit.record(nm, k, "deliver-refuse", _kept(nm, why))
+    return "aeo: [${nm}] REFUSED — deliver(): ${why}"
+}
+
+// Before anything starts: every declared delivery must be sendable. A node
+// never comes up without a file its composition said it would have.
+_deliver_gate(nm: string, k: string) -> string {
+    all = compose.get_delivers(nm)
+    n = deliver.entries_count(all)
+    if n == 0 {
+        return ""
+    }
+    if _deliver_local_ok(nm, k) == 0 {
+        if _deliver_agent_ok(nm, k) == 0 {
+            return _deliver_refuse(nm, k, "kind '${k}' has no route for a delivered file yet (local container, bwrap, nspawn, lxc and kvm nodes do, and a container in a guest that has a resident agent)")
+        }
+    }
+    i = 0
+    while i < n {
+        e = deliver.entries_at(all, i)
+        src = deliver.entry_src(e)
+        name = deliver.entry_name(e)
+        if deliver.name_ok(name) == 0 {
+            return _deliver_refuse(nm, k, "'${name}' is not a file name aeo will deliver (letters, digits, . _ - only; it is a name inside the node, not a path)")
+        }
+        if fs.exists(src) == 0 {
+            return _deliver_refuse(nm, k, "${src} is not there to deliver")
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// The local route: a digest-checked, read-only copy under the run directory,
+// shown to the node at deliver.in_node_dir() by the kind's own share renderer.
+_deliver_local(nm: string, k: string) -> string {
+    all = compose.get_delivers(nm)
+    n = deliver.entries_count(all)
+    if n == 0 {
+        return ""
+    }
+    dir = deliver.node_dir(_deliver_base(), nm)
+    i = 0
+    while i < n {
+        e = deliver.entries_at(all, i)
+        name = deliver.entry_name(e)
+        sha, size, err = deliver.place_local(deliver.entry_src(e), dir, name)
+        if err != "" {
+            return _deliver_refuse(nm, k, err)
+        }
+        _ = audit.record(nm, k, "deliver", "name=${name} bytes=${size} sha256=${sha} route=local")
+        i = i + 1
+    }
+    abs, _rk, rerr = fs.realpath(dir)
+    if rerr != "" {
+        return _deliver_refuse(nm, k, "cannot resolve ${dir}")
+    }
+    compose.grant_share(nm, abs, deliver.in_node_dir(), "ro")
+    return ""
+}
+
+// The agent route: each file to the agent at `base`, which checks it and
+// places it for `nm` before the node is started.
+_deliver_agent(nm: string, k: string, base: string, tok: string) -> string {
+    all = compose.get_delivers(nm)
+    n = deliver.entries_count(all)
+    i = 0
+    while i < n {
+        e = deliver.entries_at(all, i)
+        name = deliver.entry_name(e)
+        sha, size, err = deliver.push_to(base, tok, nm, name, deliver.entry_src(e))
+        if err != "" {
+            return _deliver_refuse(nm, k, err)
+        }
+        _ = audit.record(nm, k, "deliver", "name=${name} bytes=${size} sha256=${sha} route=agent")
+        i = i + 1
+    }
+    return ""
+}
+
+_deliver_forget_all() {
+    n = compose.count()
+    i = 0
+    while i < n {
+        nm = compose.name_at(i)
+        err = _deliver_forget(nm, compose.get_kind(nm))
+        if err != "" {
+            println(err)
+        }
+        i = i + 1
+    }
+}
+
+// After a node is down: nothing delivered to it is left on this host. Returns
+// "" or why files remain. (An agent removes its own copy when it halts a node.)
+_deliver_forget(nm: string, k: string) -> string {
+    if fs.exists(deliver.node_dir(_deliver_base(), nm)) == 0 {
+        return ""
+    }
+    err = deliver.forget(_deliver_base(), nm)
+    if err != "" {
+        _ = audit.record(nm, k, "deliver-remove-failed", err)
+        return "aeo: [${nm}] ${err}"
+    }
+    _ = audit.record(nm, k, "deliver-remove", "delivered files removed")
+    return ""
+}
+
 driver_up(nm: string, k: string) -> string {
     sgate = _strict_gate(nm, k)
     if sgate != "" {
@@ -891,6 +1038,16 @@ driver_up(nm: string, k: string) -> string {
     ygate = _syscall_gate(nm, k)
     if ygate != "" {
         return ygate
+    }
+    dgate = _deliver_gate(nm, k)
+    if dgate != "" {
+        return dgate
+    }
+    if _deliver_local_ok(nm, k) == 1 {
+        dlerr = _deliver_local(nm, k)
+        if dlerr != "" {
+            return dlerr
+        }
     }
     // A3 — NETPOLICY BEFORE REACHABILITY (FreeBSD): load the node's pf deny-default
     // anchor HERE, before any driver creates the jail / starts the guest, so there
@@ -1000,6 +1157,12 @@ driver_up(nm: string, k: string) -> string {
                 // container is NON-batchable, so the engine uses the guest agent's
                 // `status`, not a host-local podman ps). A blocking up() would
                 // outlive the level poller and trigger a spurious teardown.
+                // What was deliver()ed to this node goes to the guest's agent
+                // FIRST: the child it starts mounts what is already there.
+                dperr = _deliver_agent(nm, k, base, gtok)
+                if dperr != "" {
+                    return dperr
+                }
                 return driver_vm.agent_delegate_fire(base, host, nm, gtok)
             }
             // AGENT PATH (containment-correct): when enabled, aeo does NOT reach
@@ -1011,6 +1174,10 @@ driver_up(nm: string, k: string) -> string {
             if _agent_path_on() == 1 {
                 tok = _agent_token(host)
                 prt = _agent_port(host)
+                dperr = _deliver_agent(nm, k, "http://127.0.0.1:${string_from_int(prt)}", tok)
+                if dperr != "" {
+                    return dperr
+                }
                 return driver_vm.agent_delegate(host, nm, tok, prt)
             }
             // the host VM's ipam-resolved IP (same binding bhyve_up used) — so
@@ -1204,6 +1371,14 @@ driver_exec(nm: string, k: string, cmd: string) -> string {
 }
 
 driver_down(nm: string, k: string) -> string {
+    err = _driver_down_kind(nm, k)
+    ferr = _deliver_forget(nm, k)
+    if err == "" {
+        return ferr
+    }
+    return err
+}
+_driver_down_kind(nm: string, k: string) -> string {
     if k == "load_balancer" {
         return driver_loadbalancer.down(nm)
     }
@@ -1626,6 +1801,8 @@ run_down_supervised() {
     }
     _await_level_gone(all)
     list_free(all)
+    // the supervisor stopped the nodes; what was delivered to them is ours
+    _deliver_forget_all()
     run_report.close_unreported("halted", "halted")
     _report_end("down")
 }
@@ -2009,6 +2186,9 @@ _run_down_engine() {
     }
     intarr.intarr_free(depths)
     wait_for_idle()
+    // engine-downable nodes are swept in groups and never pass through
+    // driver_down, so what was delivered is forgotten here, for every node
+    _deliver_forget_all()
 }
 
 // Topological teardown depth of `nm`: 1 + max over its two possible parent

@@ -1,0 +1,19 @@
+// test/deliverer.ae — a test-only sender for lib/deliver: push one file to an
+// agent the way the runner does. Built by test/deliver-live.sh; not shipped.
+//   deliverer <base-url> <token> <node> <name> <path>   -> "OK <sha256> <bytes>" or "ERR <why>"
+import std.os (args_count, args_get)
+import deliver
+
+main() {
+    if args_count() < 6 {
+        println("usage: deliverer <base-url> <token> <node> <name> <path>")
+        return 2
+    }
+    sha, size, err = deliver.push_to(args_get(1), args_get(2), args_get(3), args_get(4), args_get(5))
+    if err != "" {
+        println("ERR ${err}")
+        return 1
+    }
+    println("OK ${sha} ${size}")
+    return 0
+}

@@ -644,23 +644,70 @@ Paul's position: a private artifact (a proprietary jar, an image archive)
 should be PUSHED down the tree by the orchestrator. An inner node should not
 pull anything non-public from a private registry; that needs egress and a
 credential on the contained side. Public things (a base JRE image) may still
-be pulled. Today aeo has no push path: the image is named in the composition
-and the innermost engine fetches it, or it is baked into the guest image.
-`share()` does not cross a bhyve boundary and the agent's verbs are lifecycle
-only.
+be pulled. Before this the only ways in were a named image the innermost
+engine fetches, or baking into the guest image.
 
-- [ ] **`deliver(src, dst)`** — a setter naming a local file and where it
-      lands in the node. The runner takes the sha256 at the source; a new
-      agent verb carries the file in pieces over the sealed channel; each hop
-      relays to the next agent down, checks the digest before putting the
-      file in place (fail-closed, read-only), and audits it. `aeo down`
-      removes it and verifies it gone. NOT STARTED. Unknown: how the sealed
-      channel behaves with a 100 MB payload; a relay through two or more
-      agents has never been run.
+- [x] **`deliver(src, name)`, whole files, both routes** (2026-12-22, ae
+      0.986.0, this box: Crostini x86_64, podman 4.3.1). `lib/deliver`; the
+      node sees the file read-only at `/aeo/delivered/<name>`.
+      - LOCAL (container on a host engine, bwrap, nspawn, lxc, kvm): a copy
+        in `.aeo/delivered/<node>/`, re-read and digest-checked before it
+        gets its name, mounted by the kind's share renderer.
+      - AGENT: sealed `put-begin`, binary sealed 1 MiB chunks to `POST
+        /put`, sealed `put-end`; the agent re-hashes, then places. The wire
+        carries a name, never a path. Refused unsealed, and by an agent with
+        no token.
+      - Audited on both sides with the sha256 (`deliver`, `deliver-refuse`,
+        `deliver-remove`); forgotten at `aeo down` and at an agent's `halt`.
+      - A kind with no route, a missing source or a name that is a path
+        REFUSES the node before anything starts.
+      PROVEN: `test/spec_deliver.ae` 18 (rules; the receiver in-process
+      against tampered, foreign-key, reordered, short, wrong-digest and
+      over-long transfers). `test/deliver-live.sh` 51: a real agent on
+      loopback takes 41 MB in 2 s, byte-identical, 0444 in a 0700 dir, its
+      audit trail verifies; the refusals; halt; a podman child started by
+      `delegate` reads its file and cannot write; `aeo up` of a real
+      container reads `/aeo/delivered/app.jar` and cannot write, on the plain
+      path and through a real `aeo-supervisord`; `aeo down` removes the copy.
+      NOT PROVEN / OPEN:
+      - the RUNNER's agent route (`_deliver_agent`, before a `delegate` to a
+        guest's agent in a proxmox_vm, or kvm/bhyve with AEO_AGENT_PATH=1)
+        compiles and has never run: it needs a VM. The same sender code is
+        what the live test drives through `test/deliverer.ae`.
+      - only loopback, only linux x86_64 glibc: no second host, arm64, musl,
+        FreeBSD or macOS; nothing on the Pi fleet.
+      - one hop. A relay through two agents (host -> VM agent -> container
+        agent) is not built: the middle agent places the file and mounts it
+        into the child, it does not forward it.
+      - lxc, bwrap, nspawn and kvm take the local route by the same share
+        mechanism but only a podman container was run.
+      - jail, bhyve, proxmox, firecracker, kata and the Windows engines have
+        no route and refuse.
+      - a host-exec node on a fleet host: the agent takes the file, but
+        nothing tells the workload where (`$AEO_DELIVER_ROOT/<node>/`); the
+        operator's `AEO_BOOT_CMD` has to name the path.
+      - on an SELinux host the mount is not relabelled (no `:Z`), as for
+        `share()`: the node may be denied the read.
+      - speed: 41 MB in 2 s here. The first run took 42 s: curl added
+        `Expect: 100-continue` and waited a second per chunk; `-H Expect:`
+        fixed it. One curl process per chunk remains.
+      - a transfer that stops midway leaves a `.part` file and its state in
+        the agent until the agent restarts or the name is sent again; there
+        is no resume.
+      - `aeo check` does not know about `deliver()`: a bad one is refused at
+        `up`, not at `check`.
+      - found on the way, NOT fixed: the runner's existing agent dispatches
+        (`driver_vm._agent_post`: delegate, status, death) go out UNSEALED,
+        with the token in plaintext in the body and in curl's argv. The
+        sealed channel is used by the agent's replies, by the tests and now
+        by `deliver`, but not by those. Worth its own change.
 - [ ] **Delta transfer with the zsync port** (aether-lang-dev/zsync-port,
       Artistic-2.0) as a package dependency of the runner and the agent: the
       orchestrator sends a control file, the agent answers with the ranges
-      it lacks, the orchestrator sends those. NOT STARTED in aeo, and aeo
+      it lacks, the orchestrator sends those. DEFERRED (Paul asked why it was
+      needed, 2026-12-22): with binary chunks a whole 41 MB file takes 2 s
+      on loopback, so a delta only pays on a slow or metered link. Do it
+      when there is one. NOT STARTED in aeo, and aeo
       declares no dependency yet (it would be dead weight until `deliver()`
       exists, and a declared package that is not installed stops every
       `aeo up`).

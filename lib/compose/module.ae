@@ -45,6 +45,7 @@ exports (
     strict, get_strict,
     image, command, dockerfile, health, dataset, ip, depends, env, get_env, attest, get_attest,
     cpus, memory, nic, expose, wsl_distro, share, share_rw, get_shares,
+    deliver, get_delivers, grant_share,
     gpu, gpu_device, get_gpu_mode, get_gpu_device, gpu_flags, gpu_alloc_error,
     guest_image, network, ssh_key,
     health_interval, health_budget, within, every, without, get_within_ms, get_without_ms,
@@ -509,6 +510,42 @@ _share_add(_ctx: ptr, src: string, dst: string, mode: string) {
     }
 }
 get_shares(nm: string) -> string { return config.get("aeo.cmp.shares.${nm}") }
+// A share the RUNNER adds on a node's behalf (the delivered-files mount). Not
+// grammar: a composition grants shares with share()/share_rw(). Idempotent.
+grant_share(nm: string, src: string, dst: string, mode: string) {
+    prev = config.get("aeo.cmp.shares.${nm}")
+    entry = "${src}|${dst}|${mode}"
+    if string_length(prev) == 0 {
+        config.put("aeo.cmp.shares.${nm}", entry)
+        return
+    }
+    if string_contains(prev, entry) == 1 {
+        return
+    }
+    config.put("aeo.cmp.shares.${nm}", "${prev}\n${entry}")
+}
+
+// --- deliver(): PUSH a file INTO the node -----------------------------------------
+//
+// `deliver(src, name)` hands the node a file from the orchestrating host: a
+// private artifact (a jar, an image archive) that the node must not have to
+// fetch for itself with a credential. The node finds it, read-only, at
+// /aeo/delivered/<name>. `name` is a bare file name (letters, digits, . _ -);
+// the node's side of the path is not the composition's to choose. Repeatable.
+// A local node gets a digest-checked copy; a node reached through an agent
+// gets it over the sealed channel (lib/deliver). A kind with no route REFUSES
+// to start rather than come up without its file. Stored one per line as
+// `src|name`.
+deliver(_ctx: ptr, src: string, name: string) {
+    prev = config.get("aeo.cmp.delivers.${_nm(_ctx)}")
+    entry = "${src}|${name}"
+    if string_length(prev) == 0 {
+        config.put("aeo.cmp.delivers.${_nm(_ctx)}", entry)
+    } else {
+        config.put("aeo.cmp.delivers.${_nm(_ctx)}", "${prev}\n${entry}")
+    }
+}
+get_delivers(nm: string) -> string { return config.get("aeo.cmp.delivers.${nm}") }
 
 env(_ctx: ptr, k: string, v: string) {
     prev = config.get("aeo.cmp.env.${_nm(_ctx)}")
@@ -1281,6 +1318,7 @@ reset_nodes() {
         // shares APPEND per call, so a re-declared name would accumulate a prior
         // tree's mounts — a capability leak across compositions. Clear.
         config.put("aeo.cmp.shares.${nm}", "")
+        config.put("aeo.cmp.delivers.${nm}", "")
         i = i + 1
     }
     config.put("aeo.cmp.count", "0")

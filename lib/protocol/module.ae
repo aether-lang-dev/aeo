@@ -13,6 +13,14 @@
 //     boot  <token> <node>          bring <node> up (in the agent's subtree)
 //     halt  <token> <node>          tear <node> down
 //     probe <token> <node>          report <node>'s current state
+//     put-begin <token> <node> <name> <size> <sha256>
+//                                   open a file delivery for <node>; the reply's
+//                                   state is "ready:<transfer>" or "refused:<why>"
+//     put-end   <token> <node> <name> <transfer>
+//                                   the file is all sent: check it, place it;
+//                                   "placed" or "refused:<why>"
+//       (the bytes go between the two as binary sealed chunks to /put, not as
+//        lines: lib/deliver. Both verbs are honoured only inside a SEALED frame.)
 //
 //   outbound (agent → parent):
 //     announce <token> <agent> up   "I'm <agent>, alive, ready for work"
@@ -32,7 +40,7 @@ import std.string (string_length, string_index_of, string_substring)
 exports (
     encode_boot, encode_delegate, encode_halt, encode_probe, encode_attest,
     encode_announce, encode_report,
-    verb_of, token_of, arg1_of, arg2_of
+    verb_of, token_of, arg1_of, arg2_of, arg3_of, arg4_of
 )
 
 // ---- encoders (callers build a line, hand it to a transport) ----
@@ -77,6 +85,9 @@ verb_of(line: string) -> string  { return _field(line, 0) }
 token_of(line: string) -> string { return _field(line, 1) }
 arg1_of(line: string) -> string  { return _field(line, 2) }
 arg2_of(line: string) -> string  { return _field(line, 3) }
+// Fields 4 and 5: the delivery verbs carry more than a node and a state.
+arg3_of(line: string) -> string  { return _field(line, 4) }
+arg4_of(line: string) -> string  { return _field(line, 5) }
 
 // Return the i-th space-separated field of `line` (0-based), or "".
 _field(line: string, idx: int) -> string {

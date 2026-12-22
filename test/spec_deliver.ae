@@ -1,0 +1,221 @@
+// spec_deliver — lib/deliver: pushing a file into a node. The pure rules, the
+// local route (a verified copy), and the RECEIVER driven in-process with real
+// sealed chunks — everything but the HTTP hop, which test/deliver-live.sh runs
+// against a real agent.
+
+import std.spec
+import std.os
+import std.fs
+import std.bytes
+import std.string (string_length, string_equals, string_contains, string_substring)
+import deliver
+import secure_channel
+
+_scratch() -> string {
+    d, err = fs.make_temp_dir("", "aeo-spec-deliver")
+    return d
+}
+
+_hello() -> ptr {
+    b = bytes.new(5)
+    bytes.set(b, 0, 104)
+    bytes.set(b, 1, 101)
+    bytes.set(b, 2, 108)
+    bytes.set(b, 3, 108)
+    bytes.set(b, 4, 111)
+    bytes.set_length(b, 5)
+    return b
+}
+
+// A file of n bytes with a pattern that differs block to block.
+_make(path: string, n: int) {
+    b = bytes.new(n)
+    i = 0
+    while i < n {
+        bytes.set(b, i, (i * 31 + (i / 4096)) % 251)
+        i = i + 1
+    }
+    bytes.set_length(b, n)
+    _e = fs.write_binary(path, bytes.view(b)[0..n])
+    bytes.free(b)
+}
+
+// Push `path` through the receiver in-process, the way push_to() does over HTTP.
+// `spoil`: 0 none, 1 = flip a byte of one chunk's ciphertext, 2 = send the
+// second chunk first, 3 = stop one chunk short, 4 = seal with another token.
+_push(tok: string, node: string, name: string, path: string, spoil: int) -> string {
+    sha, size, herr = deliver.file_sha256(path)
+    if herr != "" { return "hash: ${herr}" }
+    xfer, berr = deliver.receive_begin(node, name, "${size}", sha)
+    if berr != "" { return "begin: ${berr}" }
+    h, oerr = fs.open(path, "r")
+    buf = bytes.new(deliver.chunk_size())
+    long off = 0
+    idx = 0
+    going = 1
+    out = ""
+    while going == 1 {
+        n, rerr = fs.pread_into(h, buf, deliver.chunk_size(), off)
+        if n <= 0 {
+            going = 0
+        } else {
+            long at = off
+            if spoil == 2 && idx == 0 {
+                at = off + n                       // claim it belongs further on
+            }
+            stok = tok
+            if spoil == 4 { stok = "another-token-entirely" }
+            ct, nonce = secure_channel.seal_chunk(stok, deliver.aad(xfer, at), bytes.view(buf)[0..n])
+            if spoil == 1 && idx == 0 {
+                bytes.set(ct, 5, (bytes.get(ct, 5) + 1) % 256)
+            }
+            skip = 0
+            if spoil == 3 && n < deliver.chunk_size() { skip = 1 }
+            if skip == 0 {
+                cerr = deliver.receive_chunk(tok, xfer, "${at}", nonce, bytes.view(ct)[0..bytes.length(ct)])
+                if cerr != "" {
+                    out = "chunk: ${cerr}"
+                    going = 0
+                }
+            }
+            off = off + n
+            idx = idx + 1
+        }
+    }
+    _ = fs.close(h)
+    if out != "" { return out }
+    final, got, sz, eerr = deliver.receive_end(node, name, xfer)
+    if eerr != "" { return "end: ${eerr}" }
+    return "placed ${final}"
+}
+
+main() {
+    fw = spec.init()
+    d = _scratch()
+    _ = os.setenv("AEO_DELIVER_ROOT", "${d}/root")
+    src = "${d}/app.jar"
+    _make(src, 2500000)                         // three chunks, the last short
+
+    spec.describe(fw, "deliver") {
+
+        spec.describe(fw, "a delivered file's name") {
+            spec.it("takes letters, digits, dot, underscore, dash") callback {
+                spec.expect_int(deliver.name_ok("petstore-1.4_final.jar")).to_equal(1)
+            }
+            spec.it("is never a path") callback {
+                spec.expect_int(deliver.name_ok("../etc/passwd")).to_equal(0, "a slash would let a parent choose the directory")
+                spec.expect_int(deliver.name_ok("a/b")).to_equal(0)
+                spec.expect_int(deliver.name_ok(".hidden")).to_equal(0)
+                spec.expect_int(deliver.name_ok("..")).to_equal(0)
+                spec.expect_int(deliver.name_ok("")).to_equal(0)
+                spec.expect_int(deliver.name_ok("has space")).to_equal(0)
+                spec.expect_int(deliver.name_ok("semi;colon")).to_equal(0)
+            }
+        }
+
+        spec.describe(fw, "declared deliveries") {
+            spec.it("keep a source path that itself holds a bar") callback {
+                e = deliver.entry("/srv/odd|dir/app.jar", "app.jar")
+                spec.expect_str(deliver.entry_src(e)).to_equal_str("/srv/odd|dir/app.jar")
+                spec.expect_str(deliver.entry_name(e)).to_equal_str("app.jar")
+            }
+            spec.it("are read back one by one") callback {
+                all = "a|x\nb|y\nc|z"
+                spec.expect_int(deliver.entries_count(all)).to_equal(3)
+                spec.expect_str(deliver.entries_at(all, 1)).to_equal_str("b|y")
+                spec.expect_int(deliver.entries_count("")).to_equal(0)
+            }
+        }
+
+        spec.describe(fw, "an agent's reply") {
+            spec.it("gives its state, without what a sealed reply appends") callback {
+                spec.expect_str(deliver.report_state("report tok web ready:0011aabb")).to_equal_str("ready:0011aabb")
+                spec.expect_str(deliver.report_state("report tok web placed | sec: bad_key=2")).to_equal_str("placed")
+            }
+        }
+
+        spec.describe(fw, "the local route") {
+            spec.it("places a read-only copy with the source's digest") callback {
+                sha, size, err = deliver.place_local(src, "${d}/local/web", "app.jar")
+                spec.expect_str(err).to_equal_str("")
+                got, gsize, gerr = deliver.file_sha256("${d}/local/web/app.jar")
+                spec.expect_str(got).to_equal_str(sha)
+                spec.expect_int(string_length(sha)).to_equal(64)
+                o, werr = fs.open("${d}/local/web/app.jar", "r+")
+                spec.expect_int(string_length(werr) > 0).to_be_truthy("the placed file cannot be opened for writing")
+                spec.expect_int(fs.exists("${d}/local/web/app.jar.part")).to_equal(0)
+            }
+            spec.it("refuses a name that is a path, and places nothing") callback {
+                sha, size, err = deliver.place_local(src, "${d}/local/web", "../escape.jar")
+                spec.expect_int(string_length(err) > 0).to_be_truthy()
+                spec.expect_int(fs.exists("${d}/local/escape.jar")).to_equal(0)
+            }
+            spec.it("says so when the source is not there") callback {
+                sha, size, err = deliver.place_local("${d}/absent.jar", "${d}/local/web", "x.jar")
+                spec.expect_int(string_contains(err, "cannot open")).to_equal(1)
+                spec.expect_int(fs.exists("${d}/local/web/x.jar")).to_equal(0)
+            }
+            spec.it("forgets a node's deliveries, and verifies them gone") callback {
+                spec.expect_int(fs.exists("${d}/local/web/app.jar")).to_equal(1, "there is something to forget")
+                spec.expect_str(deliver.forget("${d}/local", "web")).to_equal_str("")
+                spec.expect_int(fs.exists("${d}/local/web")).to_equal(0)
+                spec.expect_str(deliver.forget("${d}/local", "never-there")).to_equal_str("")
+            }
+        }
+
+        spec.describe(fw, "the receiver") {
+            spec.it("places a file sent in sealed chunks, byte for byte") callback {
+                r = _push("tok-one", "web", "app.jar", src, 0)
+                spec.expect_str(r).to_equal_str("placed ${d}/root/web/app.jar")
+                want, ws, we = deliver.file_sha256(src)
+                got, gs, ge = deliver.file_sha256("${d}/root/web/app.jar")
+                spec.expect_str(got).to_equal_str(want)
+            }
+            spec.it("refuses a chunk whose ciphertext was changed") callback {
+                spec.expect_str(_push("tok-one", "web", "t1.jar", src, 1)).to_equal_str("chunk: bad_key")
+            }
+            spec.it("refuses a chunk sealed with another token") callback {
+                spec.expect_str(_push("tok-one", "web", "t4.jar", src, 4)).to_equal_str("chunk: bad_key")
+            }
+            spec.it("refuses a chunk that is not the next one expected") callback {
+                spec.expect_str(_push("tok-one", "web", "t2.jar", src, 2)).to_equal_str("chunk: offset",
+                    "a replayed or reordered chunk must not land")
+            }
+            spec.it("places nothing when the file arrives short") callback {
+                spec.expect_str(_push("tok-one", "web", "t3.jar", src, 3)).to_equal_str("end: short")
+                spec.expect_int(fs.exists("${d}/root/web/t3.jar")).to_equal(0)
+                spec.expect_int(fs.exists("${d}/root/web/t3.jar.part")).to_equal(0)
+            }
+            spec.it("places nothing when the digest declared is not the file's") callback {
+                xfer, berr = deliver.receive_begin("web", "t5.jar", "5", "0000000000000000000000000000000000000000000000000000000000000000")
+                ct, nonce = secure_channel.seal_chunk("tok-one", deliver.aad(xfer, 0), bytes.view(_hello())[0..5])
+                spec.expect_str(deliver.receive_chunk("tok-one", xfer, "0", nonce, bytes.view(ct)[0..bytes.length(ct)])).to_equal_str("")
+                final, got, sz, eerr = deliver.receive_end("web", "t5.jar", xfer)
+                spec.expect_str(eerr).to_equal_str("digest")
+                spec.expect_int(fs.exists("${d}/root/web/t5.jar")).to_equal(0)
+                spec.expect_int(fs.exists("${d}/root/web/t5.jar.part")).to_equal(0)
+            }
+            spec.it("refuses more bytes than were declared") callback {
+                xfer, berr = deliver.receive_begin("web", "t6.jar", "3", "0000000000000000000000000000000000000000000000000000000000000000")
+                ct, nonce = secure_channel.seal_chunk("tok-one", deliver.aad(xfer, 0), bytes.view(_hello())[0..5])
+                spec.expect_str(deliver.receive_chunk("tok-one", xfer, "0", nonce, bytes.view(ct)[0..bytes.length(ct)])).to_equal_str("overrun")
+            }
+            spec.it("refuses a name or a node that is a path") callback {
+                x1, e1 = deliver.receive_begin("web", "../x", "1", "0000000000000000000000000000000000000000000000000000000000000000")
+                spec.expect_str(e1).to_equal_str("bad-name")
+                x2, e2 = deliver.receive_begin("../web", "x", "1", "0000000000000000000000000000000000000000000000000000000000000000")
+                spec.expect_str(e2).to_equal_str("bad-name")
+            }
+            spec.it("knows nothing of a transfer it did not open, or one already ended") callback {
+                ct, nonce = secure_channel.seal_chunk("tok-one", deliver.aad("feedfacefeedface", 0), bytes.view(_hello())[0..5])
+                spec.expect_str(deliver.receive_chunk("tok-one", "feedfacefeedface", "0", nonce, bytes.view(ct)[0..bytes.length(ct)])).to_equal_str("unknown")
+                f, g, s, e = deliver.receive_end("web", "x", "feedfacefeedface")
+                spec.expect_str(e).to_equal_str("unknown")
+            }
+        }
+    }
+
+    _rc = spec.run_summary(fw)
+    _ = fs.remove_tree(d)
+    return _rc
+}

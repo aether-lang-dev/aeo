@@ -71,6 +71,8 @@ After the plant, the host has:
 - **`/health`** — an open, unauthenticated liveness endpoint (`ok`).
 - **`/dispatch`** — the authenticated command endpoint. Every command is gated by
   the courier key; a bad/absent token is a fail-closed `401`.
+- **`/put`** — where a parent sends a file's bytes for a node it will start
+  here (`deliver()` in a composition). See "Receiving a delivered file" below.
 - **No standing ssh credential** and **no interior ssh path** the workload shares.
   ssh was bootstrap-only.
 
@@ -239,6 +241,43 @@ existing recursion/tests are unaffected; sealing is opt-in on the client side.
 >   ipfw box did), bind loopback and reach the agent through an **SSH tunnel**
 >   (`ssh -L 9710:127.0.0.1:9700 host`) — the AEAD is still end-to-end; ssh is just
 >   the pipe. Don't punch firewall holes remotely on a console-less box.
+
+### Receiving a delivered file (`deliver()`)
+
+A composition can hand a node a file from the orchestrating host:
+`deliver("target/app.jar", "app.jar")`. For a node this agent starts, the file
+comes down the same port:
+
+1. `put-begin <token> <node> <name> <size> <sha256>`, inside a sealed frame.
+   The agent answers `ready:<transfer>`.
+2. The bytes, as 1 MiB chunks to `POST /put?x=<transfer>&o=<offset>&n=<nonce>`.
+   Each body is a binary sealed chunk, bound to that transfer and that offset.
+3. `put-end <token> <node> <name> <transfer>`, sealed. The agent re-reads what
+   it wrote, checks the size and the sha256, and only then gives the file its
+   name. It answers `placed`.
+
+What the agent decides, not the parent:
+
+- **Where it goes**: `$AEO_DELIVER_ROOT/<node>/<name>`, default
+  `$HOME/.aeo/delivered/<node>/<name>`. The wire carries a bare name (letters,
+  digits, `.`, `_`, `-`), never a path. The directory is 0700, the file 0444.
+- **Whether to take it at all**: both verbs are refused outside a sealed frame,
+  and an agent started with no `AEO_TOKEN` takes no files.
+- **What lands**: a chunk is taken only at the offset expected next, so a
+  replayed or reordered chunk is refused; a short file or a wrong digest
+  places nothing and leaves no partial file.
+
+Each placement and each refusal is written to this host's audit trail
+(`deliver`, `deliver-refuse`, with the sha256), and `halt <node>` removes
+everything delivered to that node (`deliver-remove`). A child container the
+agent starts for a `delegate` gets the node's directory mounted read-only at
+`/aeo/delivered`.
+
+Proven on linux x86_64, loopback, 2026-12-22 (`test/deliver-live.sh`): a 41 MB
+file in 2 s, byte-identical; every refusal above; halt; and a podman child
+started by `delegate` reading its file at `/aeo/delivered` and failing to
+write there. **Not proven**: any second host, arm64, musl, and a real guest's
+agent (the runner's own route to one needs a VM, which this box does not have).
 
 ---
 

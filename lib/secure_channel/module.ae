@@ -32,6 +32,7 @@ import std.time (now_ms)
 
 exports (
     is_wrapped, seal_line, open_line, open_line_ex,
+    seal_chunk, open_chunk,
     derive_key, to_hex, from_hex, PREFIX, WINDOW_MS, in_window
 )
 
@@ -172,6 +173,57 @@ open_line_ex(courier: string, frame: string) -> (string, string, string) {
         return cmd, nonce_hex, "stale"      // valid crypto, outside window
     }
     return cmd, nonce_hex, "ok"
+}
+
+// --- bulk data: a BINARY sealed chunk -----------------------------------------
+//
+// seal_line is for commands: it hex-encodes, one string concat per byte, which
+// measured about 120 KB/s. A file goes as binary chunks instead: the same key
+// and cipher, the ciphertext carried raw, about 110 MB/s for the cipher alone
+// (x86_64, 2026-12-22). `aad` is authenticated but not secret — the caller
+// binds the chunk to its transfer and its offset there, so a chunk cannot be
+// replayed into another transfer or another place in the file. No timestamp:
+// freshness comes from the sealed command that opened the transfer.
+
+// Seal `data` -> (ciphertext+tag as a std.bytes buffer, nonce_hex). The buffer
+// is null and nonce_hex "" on failure.
+seal_chunk(courier: string, aad: string, data: byte[]) -> (ptr, string) {
+    key = derive_key(courier)
+    if key == null {
+        return null, ""
+    }
+    nonce = _rand16()
+    if nonce == null {
+        return null, ""
+    }
+    ab = _sbytes(aad)
+    ct = aead_seal(key, nonce, bytes.view(ab)[0..string_length(aad)], data)
+    if ct == null {
+        return null, ""
+    }
+    return ct, to_hex(nonce, 16)
+}
+
+// Open a chunk -> (plaintext as a std.bytes buffer, ""), or (null, reason):
+// "malformed" (bad nonce) or "bad_key" (wrong key, wrong aad, or tampered).
+open_chunk(courier: string, aad: string, nonce_hex: string, ct: byte[]) -> (ptr, string) {
+    if string_length(nonce_hex) != 32 {
+        return null, "malformed"
+    }
+    nonce = from_hex(nonce_hex)
+    if nonce == null {
+        return null, "malformed"
+    }
+    key = derive_key(courier)
+    if key == null {
+        return null, "malformed"
+    }
+    ab = _sbytes(aad)
+    pt, err = aead_open(key, nonce, bytes.view(ab)[0..string_length(aad)], ct)
+    if err != "" {
+        return null, "bad_key"
+    }
+    return pt, ""
 }
 
 // 1 if a frame stamped at `ts` (epoch ms) is within +/- WINDOW_MS of `now`

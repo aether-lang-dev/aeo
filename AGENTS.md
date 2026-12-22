@@ -218,6 +218,18 @@ lib/scrub/         driver error text QUOTES ENGINE OUTPUT (a failed build prints
                    it to size. Any new route by which a secret reaches a node
                    must register it (scrub.value / scrub.everywhere), and any
                    new audit entry carrying driver text goes through _kept().
+lib/deliver/       deliver(src, name): PUSH a file into a node, so an inner node
+                   never pulls a private artifact with a credential. The node
+                   sees it read-only at /aeo/delivered/<name>. LOCAL node: a
+                   digest-checked copy in .aeo/delivered/<node>/, mounted by
+                   the kind's share renderer. AGENT node: sealed put-begin,
+                   binary sealed 1 MiB chunks to POST /put, sealed put-end; the
+                   agent re-hashes before the file gets its name. The wire
+                   carries a NAME, never a path (the receiver picks the
+                   directory); a chunk lands only at the next expected offset;
+                   the verbs are refused unsealed or on an agent with no
+                   token. Audited on both sides; forgotten at down/halt.
+                   `send` and `reply` are RESERVED words (hence push_to).
 lib/secrets/       SEALED values (aeo1 envelope): ciphertext in state/env/logs,
                    plaintext only at the use boundary via resolve(), fail-closed.
                    `aeo secrets keygen|seal|unseal`. NB `seal` is RESERVED —
@@ -541,6 +553,12 @@ Don't over-engineer this into an in-process binding.
 - Don't test `driver_up`'s result for an `ERR:` prefix → it returns "" or the
   bare error text. Test `string_length(err) > 0`; print with `_errtext(err)`.
   (The prefix test recorded every failed converge as a success.)
+- Don't push file bytes through `secure_channel.seal_line` → it hex-encodes
+  with a string concat per byte (about 120 KB/s). Bulk data goes through
+  `seal_chunk`/`open_chunk` (binary, about 110 MB/s for the cipher on x86_64).
+- Don't let curl POST a large body without `-H "Expect:"` → it waits a full
+  second per request for a "100 Continue" the agent's server never sends
+  (41 chunks took 42 s instead of 2 s).
 - Don't overclaim "live" → keep the proven-vs-modeled discipline; say which box,
   which date, what was actually run.
 

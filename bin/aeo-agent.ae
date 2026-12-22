@@ -45,6 +45,7 @@ import driver_mac_exec
 import confine_landlock
 import sandbox_preload
 import audit
+import deliver
 import std.fs
 import driver_lxc
 import driver_nspawn
@@ -53,7 +54,7 @@ import secure_channel
 import std.http (server_create, server_set_host, server_get, server_post,
                  server_start_background,
                  response_set_status, response_set_header, response_set_body,
-                 request_body)
+                 request_body, request_body_bytes, query_param)
 import std.net (tcp_connect_raw, tcp_close)
 
 extern exit(code: int)
@@ -211,6 +212,121 @@ _seal_out(token: string, rep: string, was_sealed: int) -> string {
     return sealed
 }
 
+// ---- file delivery (lib/deliver): a parent PUSHES a file for a node ----------
+//
+// put-begin and put-end arrive through /dispatch like any verb, but are
+// honoured only inside a SEALED frame and only when this agent has a token: a
+// file is not taken from a parent that has not proved it holds the key, and
+// its name and digest do not travel in the clear. The bytes come to /put as
+// binary sealed chunks. The agent decides WHERE: deliver.root()/<node>/<name>;
+// the wire carries no path. Each placement or refusal is audited on this host.
+
+_deliver_gate(me: string, token: string, v: string, was_sealed: int) -> string {
+    if string_length(token) == 0 {
+        println("aeo-agent[${me}]: REFUSED ${v} — this agent has no token; it takes no files")
+        return "refused:no-token"
+    }
+    if was_sealed == 0 {
+        println("aeo-agent[${me}]: REFUSED ${v} — not sealed")
+        return "refused:unsealed"
+    }
+    return ""
+}
+
+_deliver_begin(me: string, token: string, line: string, was_sealed: int) -> string {
+    node = protocol.arg1_of(line)
+    name = protocol.arg2_of(line)
+    gate = _deliver_gate(me, token, "put-begin", was_sealed)
+    if gate != "" {
+        _audit_deliver(node, "deliver-refuse", "name=${name}: ${gate}")
+        return protocol.encode_report(token, node, gate)
+    }
+    xfer, err = deliver.receive_begin(node, name, protocol.arg3_of(line), protocol.arg4_of(line))
+    if err != "" {
+        println("aeo-agent[${me}]: put-begin ${node} ${name} refused: ${err}")
+        _audit_deliver(node, "deliver-refuse", "name=${name}: ${err}")
+        return protocol.encode_report(token, node, "refused:${err}")
+    }
+    println("aeo-agent[${me}]: put-begin ${node} ${name} (${protocol.arg3_of(line)} bytes)")
+    return protocol.encode_report(token, node, "ready:${xfer}")
+}
+
+_deliver_end(me: string, token: string, line: string, was_sealed: int) -> string {
+    node = protocol.arg1_of(line)
+    name = protocol.arg2_of(line)
+    gate = _deliver_gate(me, token, "put-end", was_sealed)
+    if gate != "" {
+        _audit_deliver(node, "deliver-refuse", "name=${name}: ${gate}")
+        return protocol.encode_report(token, node, gate)
+    }
+    final, sha, size_s, err = deliver.receive_end(node, name, protocol.arg3_of(line))
+    if err != "" {
+        println("aeo-agent[${me}]: put-end ${node} ${name} refused: ${err}")
+        _audit_deliver(node, "deliver-refuse", "name=${name}: ${err}")
+        return protocol.encode_report(token, node, "refused:${err}")
+    }
+    println("aeo-agent[${me}]: placed ${final}")
+    _audit_deliver(node, "deliver", "name=${name} bytes=${size_s} sha256=${sha} at=${final}")
+    return protocol.encode_report(token, node, "placed")
+}
+
+// A node that is halted keeps nothing that was delivered to it.
+_deliver_forget(node: string) {
+    base = deliver.root()
+    if string_length(base) == 0 {
+        return
+    }
+    if fs.exists(deliver.node_dir(base, node)) == 0 {
+        return
+    }
+    err = deliver.forget(base, node)
+    if err != "" {
+        println("aeo-agent[${node}]: ${err}")
+        _audit_deliver(node, "deliver-remove-failed", err)
+        return
+    }
+    _audit_deliver(node, "deliver-remove", "all delivered files removed at halt")
+}
+
+_audit_deliver(node: string, event: string, detail: string) {
+    ap = _agent_audit_path()
+    if string_length(ap) == 0 {
+        println("aeo-agent[${node}]: ${event} NOT audited: neither AEO_AUDIT nor HOME is set")
+        return
+    }
+    _ = os.setenv("AEO_AUDIT", ap)
+    aerr = audit.record(node, "agent", event, detail)
+    if string_length(aerr) > 0 {
+        println("aeo-agent[${node}]: ${event} NOT audited: ${aerr}")
+    }
+}
+
+// POST /put?x=<transfer>&o=<offset>&n=<nonce hex>, body = one sealed chunk.
+// 200 when taken; 409 with the reason otherwise. A chunk that does not open
+// counts as an attempt, like a bad command frame.
+h_put_(req: ptr, res: ptr, ud: ptr) -> int {
+    token = config.get("aeo.agent.token")
+    if string_length(token) == 0 {
+        response_set_status(res, 403)
+        response_set_body(res, "no-token")
+        return 0
+    }
+    x, _xe = query_param(req, "x")
+    o, _oe = query_param(req, "o")
+    n, _ne = query_param(req, "n")
+    err = deliver.receive_chunk(token, x, o, n, request_body_bytes(req))
+    if err != "" {
+        if err == "bad_key" { _sec_record("bad_key") }
+        if err == "malformed" { _sec_record("malformed") }
+        response_set_status(res, 409)
+        response_set_body(res, err)
+        return 0
+    }
+    response_set_status(res, 200)
+    response_set_body(res, "ok")
+    return 0
+}
+
 h_dispatch_(req: ptr, res: ptr, ud: ptr) -> int {
     me = config.get("aeo.agent.me")
     token = config.get("aeo.agent.token")
@@ -224,7 +340,7 @@ h_dispatch_(req: ptr, res: ptr, ud: ptr) -> int {
         response_set_body(res, "unauthorized")
         return 0
     }
-    rep = _dispatch_verb(me, token, line)
+    rep = _dispatch_verb(me, token, line, was_sealed)
     response_set_status(res, 200)
     response_set_header(res, "Content-Type", "text/plain")
     response_set_body(res, _seal_out(token, rep, was_sealed))   // seal reply iff request was sealed
@@ -252,6 +368,7 @@ _run_http(me: string, token: string, port: int) {
     server_set_host(raw, bind)
     server_get(raw, "/health", h_health_, 0)
     server_post(raw, "/dispatch", h_dispatch_, 0)
+    server_post(raw, "/put", h_put_, 0)
     // Non-blocking start (detached thread) so this process can ALSO act as an
     // http client — the serve-and-dial property a middle agent needs.
     serr = server_start_background(raw)
@@ -418,7 +535,7 @@ _auth_ok(token: string, presented: string) -> int {
 // refused/unknown command. Pure w.r.t. transport: file mode `put`s the result
 // to the outbox; http mode returns it as the response body. boot/probe/delegate/
 // halt all funnel through here so the two transports can't diverge.
-_dispatch_verb(me: string, token: string, line: string) -> string {
+_dispatch_verb(me: string, token: string, line: string, was_sealed: int) -> string {
     v = protocol.verb_of(line)
     tok = protocol.token_of(line)
     node = protocol.arg1_of(line)
@@ -428,6 +545,12 @@ _dispatch_verb(me: string, token: string, line: string) -> string {
         return ""
     }
 
+    if v == "put-begin" {
+        return _deliver_begin(me, token, line, was_sealed)
+    }
+    if v == "put-end" {
+        return _deliver_end(me, token, line, was_sealed)
+    }
     if v == "boot" {
         // optional per-dispatch kind: `boot <tok> <node> <kind>` (field 3). "" =
         // the agent's AEO_BOOT_KIND default. Lets one agent boot mixed substrates.
@@ -506,6 +629,7 @@ _dispatch_verb(me: string, token: string, line: string) -> string {
     if v == "halt" {
         println("aeo-agent[${me}]: halt ${node}")
         _de = _down_node(node, protocol.arg2_of(line))
+        _deliver_forget(node)
         return protocol.encode_report(token, node, "down")
     }
     println("aeo-agent[${me}]: unknown verb '${v}'")
@@ -519,7 +643,7 @@ _handle(me: string, token: string, outbox: string, wire: string) -> int {
     // bad frame -> empty line, which _dispatch_verb's own auth gate then refuses),
     // and seal the reply back iff the request was sealed.
     line, was_sealed = _unseal_in(token, wire)
-    rep = _dispatch_verb(me, token, line)
+    rep = _dispatch_verb(me, token, line, was_sealed)
     if string_length(rep) > 0 {
         _ = put(outbox, _next(), _seal_out(token, rep, was_sealed))
     }
@@ -1004,16 +1128,31 @@ _fire_child_async(token: string, child: string) {
     img = _env_or("AEO_CHILD_IMAGE", "docker.io/library/debian:stable-slim")
     abin = _env_or("AEO_AGENT_SELF", "/usr/local/bin/aeo-agent")
     log = "/tmp/aeo-child-${child}.log"
+    dmount = _delivered_mount(child)
     // one self-contained bring-up script, backgrounded via setsid so it outlives
     // this handler. `until podman` covers the background install; the run retries
     // ride the just-installed 125 race.
-    script = "echo start >> ${log}; i=0; until command -v podman >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 600 ] && { echo no-podman >> ${log}; exit 1; }; sleep 1; done; echo podman-ready >> ${log}; t=0; while [ $t -lt 20 ]; do podman rm -f aeo-${child} >/dev/null 2>&1; if podman run -d --name aeo-${child} -p ${port}:${port} -v ${abin}:/aeo-agent:ro -e AEO_TRANSPORT=http -e AEO_PORT=${port} -e AEO_NODE=${child} -e AEO_TOKEN=${token} -e AEO_BIND=0.0.0.0 -e AEO_BOOT_NOOP=1 ${img} /aeo-agent >>${log} 2>&1; then echo run-ok >> ${log}; break; fi; t=$((t+1)); echo run-retry-$t >> ${log}; sleep 3; done"
+    script = "echo start >> ${log}; i=0; until command -v podman >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 600 ] && { echo no-podman >> ${log}; exit 1; }; sleep 1; done; echo podman-ready >> ${log}; t=0; while [ $t -lt 20 ]; do podman rm -f aeo-${child} >/dev/null 2>&1; if podman run -d --name aeo-${child} -p ${port}:${port} -v ${abin}:/aeo-agent:ro${dmount} -e AEO_TRANSPORT=http -e AEO_PORT=${port} -e AEO_NODE=${child} -e AEO_TOKEN=${token} -e AEO_BIND=0.0.0.0 -e AEO_BOOT_NOOP=1 ${img} /aeo-agent >>${log} 2>&1; then echo run-ok >> ${log}; break; fi; t=$((t+1)); echo run-retry-$t >> ${log}; sleep 3; done"
     av = list_new()
     list_add(av, "-c")
     list_add(av, "setsid sh -c '${script}' </dev/null >>${log} 2>&1 &")
     o, s, e = run_capture("/bin/sh", av, null)
     list_free(av)
     _crumb(child, "fired async bring-up")
+}
+// The podman flag that shows a child what was delivered to it, read-only, at
+// deliver.in_node_dir(); "" when nothing was. (No :Z — an SELinux relabel is
+// the operator's call, as for share().)
+_delivered_mount(child: string) -> string {
+    base = deliver.root()
+    if string_length(base) == 0 {
+        return ""
+    }
+    d = deliver.node_dir(base, child)
+    if fs.exists(d) == 0 {
+        return ""
+    }
+    return " -v ${d}:${deliver.in_node_dir()}:ro"
 }
 _ensure_child_container(token: string, child: string, port: string) -> string {
     _crumb(child, "enter port=${port}")
@@ -1032,7 +1171,8 @@ _ensure_child_container(token: string, child: string, port: string) -> string {
     _crumb(child, "podman ready; running container")
     img = _env_or("AEO_CHILD_IMAGE", "docker.io/library/debian:stable-slim")
     abin = _env_or("AEO_AGENT_SELF", "/usr/local/bin/aeo-agent")
-    run = "podman rm -f aeo-${child} >/dev/null 2>&1; podman run -d --name aeo-${child} -p ${port}:${port} -v ${abin}:/aeo-agent:ro -e AEO_TRANSPORT=http -e AEO_PORT=${port} -e AEO_NODE=${child} -e AEO_TOKEN=${token} -e AEO_BIND=0.0.0.0 -e AEO_BOOT_NOOP=1 ${img} /aeo-agent 2>&1"
+    dmount = _delivered_mount(child)
+    run = "podman rm -f aeo-${child} >/dev/null 2>&1; podman run -d --name aeo-${child} -p ${port}:${port} -v ${abin}:/aeo-agent:ro${dmount} -e AEO_TRANSPORT=http -e AEO_PORT=${port} -e AEO_NODE=${child} -e AEO_TOKEN=${token} -e AEO_BIND=0.0.0.0 -e AEO_BOOT_NOOP=1 ${img} /aeo-agent 2>&1"
     // Retry the run: a `podman run` fired the instant podman finished installing
     // hits a TRANSIENT init/lock error (exit 125 — storage db not ready / a
     // concurrent podman from the background install still holding a lock). A few

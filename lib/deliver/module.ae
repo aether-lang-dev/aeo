@@ -1,0 +1,648 @@
+// lib/deliver — PUSH a file into a node: the orchestrator hands a private
+// artifact (a jar, an image archive) DOWN the tree, so no inner node has to
+// reach out to a private registry with a credential.
+//
+// One grammar, two routes, one place the node sees it:
+//
+//   deliver("target/app.jar", "app.jar")   ->   /aeo/delivered/app.jar  (read-only)
+//
+//   LOCAL node   place_local(): a copy into the run's .aeo/delivered/<node>/,
+//                re-read and digest-checked before it takes its final name.
+//   AGENT node   push_to(): over the agent's port, to receive_*() below —
+//                  put-begin   a SEALED command: name, size, sha256 -> a transfer id
+//                  POST /put   1 MiB chunks, each a BINARY sealed frame
+//                              (secure_channel.seal_chunk) bound to that
+//                              transfer and its offset
+//                  put-end     a SEALED command: the agent re-reads what it
+//                              wrote, checks size and sha256, and only then
+//                              gives the file its final name, read-only.
+//
+// What holds:
+//   - content flows DOWN only; nothing here lets a node ask for anything;
+//   - the wire names a NAME, never a path: the receiver decides the directory
+//     (root()/<node>/), so a parent cannot write elsewhere on the host;
+//   - a chunk is accepted only at the offset the receiver expects next, so a
+//     replayed, reordered or foreign chunk is refused;
+//   - a wrong digest leaves nothing behind (fail-closed);
+//   - no token, no transfer: push_to() refuses to push to an unauthenticated agent.
+//
+// Whole files only. Sending just the changed blocks (the zsync port) is a later
+// step, and only worth it on a slow link: see TODO.md, "Artifact delivery".
+
+import std.fs
+import std.bytes
+import std.config
+import std.os (run_capture, getenv)
+import std.list (list_new, list_add, list_free)
+import std.string (string_length, string_char_at, string_substring, string_index_of,
+                   string_equals, string_from_long, to_long, string_trim)
+import std.cryptography.sha2 as sha2
+import std.cryptography (random_bytes)
+import secure_channel
+
+exports (
+    name_ok, chunk_size, aad, in_node_dir, root, node_dir,
+    entry, entry_src, entry_name, entries_count, entries_at,
+    file_sha256, place_local, forget,
+    push_to,
+    receive_begin, receive_chunk, receive_end,
+    report_state
+)
+
+// ---- pure -------------------------------------------------------------------
+
+// A delivered file's name: 1..128 of [A-Za-z0-9._-], not starting with a dot.
+// No slash can pass, so a name is never a path.
+name_ok(s: string) -> int {
+    n = string_length(s)
+    if n < 1 || n > 128 {
+        return 0
+    }
+    if string_char_at(s, 0) == 46 {
+        return 0
+    }
+    i = 0
+    while i < n {
+        c = string_char_at(s, i)
+        good = 0
+        if c >= 48 && c <= 57 { good = 1 }
+        if c >= 65 && c <= 90 { good = 1 }
+        if c >= 97 && c <= 122 { good = 1 }
+        if c == 46 || c == 95 || c == 45 { good = 1 }
+        if good == 0 {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+chunk_size() -> int {
+    return 1048576
+}
+
+// What a chunk's seal is bound to: its transfer and where it goes in the file.
+aad(xfer: string, offset: long) -> string {
+    return "AE1D:${xfer}:${string_from_long(offset)}"
+}
+
+// Where a node finds what was delivered to it.
+in_node_dir() -> string {
+    return "/aeo/delivered"
+}
+
+// One declared delivery is stored as "src|name" (a name cannot hold a '|').
+entry(src: string, name: string) -> string {
+    return "${src}|${name}"
+}
+entry_src(e: string) -> string {
+    bar = _last_bar(e)
+    if bar < 0 {
+        return e
+    }
+    return string_substring(e, 0, bar)
+}
+entry_name(e: string) -> string {
+    bar = _last_bar(e)
+    if bar < 0 {
+        return ""
+    }
+    return string_substring(e, bar + 1, string_length(e))
+}
+_last_bar(e: string) -> int {
+    i = string_length(e) - 1
+    while i >= 0 {
+        if string_char_at(e, i) == 124 {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+// Entries are newline-separated.
+entries_count(all: string) -> int {
+    n = string_length(all)
+    if n == 0 {
+        return 0
+    }
+    c = 1
+    i = 0
+    while i < n {
+        if string_char_at(all, i) == 10 {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+entries_at(all: string, idx: int) -> string {
+    n = string_length(all)
+    start = 0
+    cur = 0
+    i = 0
+    while i <= n {
+        at_end = 0
+        if i == n { at_end = 1 }
+        if at_end == 0 {
+            if string_char_at(all, i) == 10 { at_end = 1 }
+        }
+        if at_end == 1 {
+            if cur == idx {
+                return string_substring(all, start, i)
+            }
+            cur = cur + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// The state field of a "report <token> <node> <state>" answer. A sealed answer
+// may carry " | sec: ..." after it; that is cut off.
+report_state(rep: string) -> string {
+    t = string_trim(rep)
+    bar = string_index_of(t, " | ")
+    if bar >= 0 {
+        t = string_substring(t, 0, bar)
+    }
+    i = string_length(t) - 1
+    while i >= 0 {
+        if string_char_at(t, i) == 32 {
+            return string_substring(t, i + 1, string_length(t))
+        }
+        i = i - 1
+    }
+    return t
+}
+
+// ---- where delivered files live ----------------------------------------------
+
+// The receiver's own choice: AEO_DELIVER_ROOT, else $HOME/.aeo/delivered.
+// "" when neither is known (then nothing is received).
+root() -> string {
+    r = getenv("AEO_DELIVER_ROOT")
+    if r != null {
+        if string_length(r) > 0 {
+            return r
+        }
+    }
+    h = getenv("HOME")
+    if h == null {
+        return ""
+    }
+    if string_length(h) == 0 {
+        return ""
+    }
+    return "${h}/.aeo/delivered"
+}
+node_dir(base: string, node: string) -> string {
+    return "${base}/${node}"
+}
+
+// ---- digest ------------------------------------------------------------------
+
+// Streamed sha256 of a file -> (hex, size, err). Memory is one chunk.
+file_sha256(path: string) -> (string, long, string) {
+    long total = 0
+    h, oerr = fs.open(path, "r")
+    if oerr != "" {
+        return "", total, "cannot open ${path}"
+    }
+    ctx, cerr = sha2.new("sha256")
+    if cerr != "" {
+        _ = fs.close(h)
+        return "", total, cerr
+    }
+    buf = bytes.new(chunk_size())
+    going = 1
+    while going == 1 {
+        n, rerr = fs.pread_into(h, buf, chunk_size(), total)
+        if rerr != "" {
+            _ = fs.close(h)
+            bytes.free(buf)
+            return "", total, "cannot read ${path}"
+        }
+        if n <= 0 {
+            going = 0
+        } else {
+            sha2.update(ctx, bytes.view(buf)[0..n])
+            total = total + n
+        }
+    }
+    _ = fs.close(h)
+    bytes.free(buf)
+    return sha2.final_hex(ctx), total, ""
+}
+
+// ---- local route --------------------------------------------------------------
+
+// Copy `src` to `dir`/`name`, read-only, and only if what landed has the
+// source's digest. Returns (sha256, size, err). On any failure nothing with the
+// final name is left from this call.
+place_local(src: string, dir: string, name: string) -> (string, long, string) {
+    long zero = 0
+    if name_ok(name) == 0 {
+        return "", zero, "'${name}' is not a file name aeo will deliver (letters, digits, . _ - only)"
+    }
+    want, size, herr = file_sha256(src)
+    if herr != "" {
+        return "", zero, herr
+    }
+    _m = fs.mkdir_p(dir)
+    _c1, _c2, _c3 = fs.chmod(dir, 448)
+    part = "${dir}/${name}.part"
+    cerr = _copy(src, part)
+    if cerr != "" {
+        _ = fs.unlink(part)
+        return "", zero, cerr
+    }
+    got, gsize, gerr = file_sha256(part)
+    if gerr != "" {
+        _ = fs.unlink(part)
+        return "", zero, gerr
+    }
+    if string_equals(got, want) == 0 || gsize != size {
+        _ = fs.unlink(part)
+        return "", zero, "the copy of ${src} does not have the source's sha256"
+    }
+    ferr = _finalize(part, "${dir}/${name}")
+    if ferr != "" {
+        return "", zero, ferr
+    }
+    return want, size, ""
+}
+
+_copy(src: string, dst: string) -> string {
+    h, oerr = fs.open(src, "r")
+    if oerr != "" {
+        return "cannot open ${src}"
+    }
+    o, werr = fs.open(dst, "w")
+    if werr != "" {
+        _ = fs.close(h)
+        return "cannot create ${dst}"
+    }
+    buf = bytes.new(chunk_size())
+    long off = 0
+    going = 1
+    err = ""
+    while going == 1 {
+        n, rerr = fs.pread_into(h, buf, chunk_size(), off)
+        if rerr != "" {
+            err = "cannot read ${src}"
+            going = 0
+        } else {
+            if n <= 0 {
+                going = 0
+            } else {
+                _w, pwerr = fs.pwrite(o, bytes.view(buf)[0..n], off)
+                if pwerr != "" {
+                    err = "cannot write ${dst}"
+                    going = 0
+                }
+                off = off + n
+            }
+        }
+    }
+    bytes.free(buf)
+    _ = fs.close(h)
+    cl = fs.close(o)
+    if err == "" {
+        if cl != "" {
+            err = "cannot write ${dst}: ${cl}"
+        }
+    }
+    return err
+}
+
+// part -> final, read-only. An earlier delivery of the same name is replaced.
+_finalize(part: string, final: string) -> string {
+    _c1, _c2, _c3 = fs.chmod(part, 292)
+    rerr = fs.rename(part, final)
+    if rerr != "" {
+        _ = fs.unlink(part)
+        return "cannot put ${final} in place: ${rerr}"
+    }
+    return ""
+}
+
+// Remove everything delivered to `node` under `base`. Returns "" when it is
+// gone (or was never there), else why not.
+forget(base: string, node: string) -> string {
+    if string_length(base) == 0 || name_ok(node) == 0 {
+        return ""
+    }
+    d = node_dir(base, node)
+    if fs.exists(d) == 0 {
+        return ""
+    }
+    // the files are read-only but the directory is ours: remove_tree unlinks
+    _r = fs.remove_tree(d)
+    if fs.exists(d) == 1 {
+        return "delivered files for '${node}' are still at ${d}"
+    }
+    return ""
+}
+
+// ---- agent route: the SENDER (the orchestrator, or an agent relaying down) ----
+
+// Push `path` to the agent at `base` as `name` for `node`. Returns
+// (sha256, size, err).
+push_to(base: string, token: string, node: string, name: string, path: string) -> (string, long, string) {
+    long zero = 0
+    if string_length(token) == 0 {
+        return "", zero, "no token for this agent: aeo does not push a file to an unauthenticated agent"
+    }
+    if name_ok(name) == 0 {
+        return "", zero, "'${name}' is not a file name aeo will deliver (letters, digits, . _ - only)"
+    }
+    sha, size, herr = file_sha256(path)
+    if herr != "" {
+        return "", zero, herr
+    }
+    rep, perr = _post_sealed(base, token, "put-begin ${token} ${node} ${name} ${string_from_long(size)} ${sha}")
+    if perr != "" {
+        return "", zero, "agent at ${base} did not take put-begin: ${perr}"
+    }
+    st = report_state(rep)
+    if string_length(st) < 7 || string_equals(string_substring(st, 0, 6), "ready:") == 0 {
+        return "", zero, "agent at ${base} refused ${name}: ${st}"
+    }
+    xfer = string_substring(st, 6, string_length(st))
+
+    h, oerr = fs.open(path, "r")
+    if oerr != "" {
+        return "", zero, "cannot open ${path}"
+    }
+    tmp, terr = fs.make_temp_file("", "aeo-chunk")
+    if terr != "" {
+        _ = fs.close(h)
+        return "", zero, "cannot make a temporary file for the sealed chunk"
+    }
+    buf = bytes.new(chunk_size())
+    long off = 0
+    err = ""
+    going = 1
+    while going == 1 {
+        n, rerr = fs.pread_into(h, buf, chunk_size(), off)
+        if rerr != "" {
+            err = "cannot read ${path}"
+            going = 0
+        } else {
+            if n <= 0 {
+                going = 0
+            } else {
+                ct, nonce_hex = secure_channel.seal_chunk(token, aad(xfer, off), bytes.view(buf)[0..n])
+                if ct == null {
+                    err = "could not seal a chunk"
+                    going = 0
+                } else {
+                    // only CIPHERTEXT touches the temporary file
+                    werr = fs.write_binary(tmp, bytes.view(ct)[0..bytes.length(ct)])
+                    bytes.free(ct)
+                    if werr != "" {
+                        err = "cannot write the sealed chunk"
+                        going = 0
+                    } else {
+                        cerr = _post_chunk(base, xfer, off, nonce_hex, tmp)
+                        if cerr != "" {
+                            err = "chunk at ${string_from_long(off)}: ${cerr}"
+                            going = 0
+                        }
+                        off = off + n
+                    }
+                }
+            }
+        }
+    }
+    bytes.free(buf)
+    _ = fs.close(h)
+    _ = fs.unlink(tmp)
+    if err != "" {
+        return "", zero, err
+    }
+    rep2, perr2 = _post_sealed(base, token, "put-end ${token} ${node} ${name} ${xfer}")
+    if perr2 != "" {
+        return "", zero, "agent at ${base} did not answer put-end: ${perr2}"
+    }
+    st2 = report_state(rep2)
+    if string_equals(st2, "placed") == 0 {
+        return "", zero, "agent at ${base} did not place ${name}: ${st2}"
+    }
+    return sha, size, ""
+}
+
+// Seal a command, POST it to /dispatch, open the sealed answer.
+_post_sealed(base: string, token: string, line: string) -> (string, string) {
+    frame = secure_channel.seal_line(token, line)
+    if string_length(frame) == 0 {
+        return "", "could not seal the command"
+    }
+    av = list_new()
+    list_add(av, "-sS")
+    list_add(av, "--max-time")
+    list_add(av, "120")
+    list_add(av, "-X")
+    list_add(av, "POST")
+    list_add(av, "--data")
+    list_add(av, frame)
+    list_add(av, "${base}/dispatch")
+    out, status, err = run_capture("curl", av, null)
+    list_free(av)
+    if err != "" {
+        return "", "curl did not run"
+    }
+    if status != 0 {
+        return "", "no answer"
+    }
+    answer = string_trim(out)
+    if secure_channel.is_wrapped(answer) == 0 {
+        // an agent answers a sealed command with a sealed answer; anything else
+        // (a bare "unauthorized") is a refusal
+        return "", "refused (${answer})"
+    }
+    plain, oerr = secure_channel.open_line(token, answer)
+    if oerr != "" {
+        return "", "the answer did not open (${oerr})"
+    }
+    return plain, ""
+}
+
+// POST one sealed chunk (already on disk as ciphertext) to /put.
+_post_chunk(base: string, xfer: string, off: long, nonce_hex: string, ctfile: string) -> string {
+    av = list_new()
+    list_add(av, "-sS")
+    list_add(av, "--max-time")
+    list_add(av, "120")
+    list_add(av, "-o")
+    list_add(av, "/dev/null")
+    list_add(av, "-w")
+    list_add(av, "%{http_code}")
+    list_add(av, "-X")
+    list_add(av, "POST")
+    list_add(av, "-H")
+    list_add(av, "Content-Type: application/octet-stream")
+    // no "Expect: 100-continue": curl adds it for a body this size and then
+    // waits a full second for an answer the agent's server does not give
+    // (measured: 41 chunks, 42 s with it, see TODO)
+    list_add(av, "-H")
+    list_add(av, "Expect:")
+    list_add(av, "--data-binary")
+    list_add(av, "@${ctfile}")
+    list_add(av, "${base}/put?x=${xfer}&o=${string_from_long(off)}&n=${nonce_hex}")
+    out, status, err = run_capture("curl", av, null)
+    list_free(av)
+    if err != "" {
+        return "curl did not run"
+    }
+    if status != 0 {
+        return "no answer"
+    }
+    code = string_trim(out)
+    if string_equals(code, "200") == 0 {
+        return "refused (http ${code})"
+    }
+    return ""
+}
+
+// ---- agent route: the RECEIVER (state is per process, in std.config) ----------
+
+_k(xfer: string, f: string) -> string {
+    return "aeo.dlv.${xfer}.${f}"
+}
+
+// put-begin: open a transfer. Returns (transfer id, "") or ("", why).
+receive_begin(node: string, name: string, size_s: string, sha: string) -> (string, string) {
+    base = root()
+    if string_length(base) == 0 {
+        return "", "no-root"
+    }
+    if name_ok(node) == 0 || name_ok(name) == 0 {
+        return "", "bad-name"
+    }
+    size, serr = to_long(size_s)
+    if serr != "" || size < 0 {
+        return "", "bad-size"
+    }
+    if string_length(sha) != 64 {
+        return "", "bad-digest"
+    }
+    dir = node_dir(base, node)
+    _m = fs.mkdir_p(dir)
+    _c1, _c2, _c3 = fs.chmod(dir, 448)
+    part = "${dir}/${name}.part"
+    o, werr = fs.open(part, "w")              // creates or truncates
+    if werr != "" {
+        return "", "cannot-create"
+    }
+    _ = fs.close(o)
+    _d1, _d2, _d3 = fs.chmod(part, 384)
+    raw, n, rerr = random_bytes(8)
+    if rerr != "" || n < 8 {
+        return "", "no-random"
+    }
+    rb = bytes.new(8)
+    i = 0
+    while i < 8 {
+        bytes.set(rb, i, string_char_at(raw, i))
+        i = i + 1
+    }
+    xfer = secure_channel.to_hex(rb, 8)
+    bytes.free(rb)
+    config.put(_k(xfer, "part"), part)
+    config.put(_k(xfer, "final"), "${dir}/${name}")
+    config.put(_k(xfer, "node"), node)
+    config.put(_k(xfer, "name"), name)
+    config.put(_k(xfer, "size"), string_from_long(size))
+    config.put(_k(xfer, "sha"), sha)
+    config.put(_k(xfer, "next"), "0")
+    return xfer, ""
+}
+
+// One chunk. Returns "" when taken, else why not: "unknown" (no such
+// transfer), "offset" (not the next one expected), "bad_key"/"malformed" (the
+// seal), "overrun" (more than was declared), "write".
+receive_chunk(token: string, xfer: string, off_s: string, nonce_hex: string, ct: byte[]) -> string {
+    if config.has(_k(xfer, "part")) == 0 {
+        return "unknown"
+    }
+    part = config.get(_k(xfer, "part"))
+    if string_length(part) == 0 {
+        return "unknown"
+    }
+    off, oerr = to_long(off_s)
+    if oerr != "" {
+        return "offset"
+    }
+    next, _ne = to_long(config.get(_k(xfer, "next")))
+    if off != next {
+        return "offset"
+    }
+    pt, perr = secure_channel.open_chunk(token, aad(xfer, off), nonce_hex, ct)
+    if perr != "" {
+        return perr
+    }
+    n = bytes.length(pt)
+    size, _se = to_long(config.get(_k(xfer, "size")))
+    if off + n > size {
+        bytes.free(pt)
+        return "overrun"
+    }
+    o, werr = fs.open(part, "r+")
+    if werr != "" {
+        bytes.free(pt)
+        return "write"
+    }
+    _w, pwerr = fs.pwrite(o, bytes.view(pt)[0..n], off)
+    bytes.free(pt)
+    cl = fs.close(o)
+    if pwerr != "" || cl != "" {
+        return "write"
+    }
+    config.put(_k(xfer, "next"), string_from_long(off + n))
+    return ""
+}
+
+// put-end: check what was written, then give it its name. Returns
+// (final path, sha256, size as text, "") or ("", "", "", why). Whatever the
+// outcome the transfer is over; on a failure the partial file is removed.
+receive_end(node: string, name: string, xfer: string) -> (string, string, string, string) {
+    if config.has(_k(xfer, "part")) == 0 {
+        return "", "", "", "unknown"
+    }
+    part = config.get(_k(xfer, "part"))
+    if string_length(part) == 0 {
+        return "", "", "", "unknown"
+    }
+    final = config.get(_k(xfer, "final"))
+    want = config.get(_k(xfer, "sha"))
+    size_s = config.get(_k(xfer, "size"))
+    same = 1
+    if string_equals(config.get(_k(xfer, "node")), node) == 0 { same = 0 }
+    if string_equals(config.get(_k(xfer, "name")), name) == 0 { same = 0 }
+    config.put(_k(xfer, "part"), "")           // one end per transfer
+    if same == 0 {
+        _ = fs.unlink(part)
+        return "", "", "", "mismatch"
+    }
+    size, _se = to_long(size_s)
+    got, gsize, gerr = file_sha256(part)
+    if gerr != "" {
+        _ = fs.unlink(part)
+        return "", "", "", "unreadable"
+    }
+    if gsize != size {
+        _ = fs.unlink(part)
+        return "", "", "", "short"
+    }
+    if string_equals(got, want) == 0 {
+        _ = fs.unlink(part)
+        return "", "", "", "digest"
+    }
+    ferr = _finalize(part, final)
+    if ferr != "" {
+        return "", "", "", "cannot-place"
+    }
+    return final, got, size_s, ""
+}

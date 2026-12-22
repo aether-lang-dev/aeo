@@ -350,6 +350,12 @@ grouped by what they declare:
   `"sys:ptrace"` for one call) tightens the stock container syscall profile;
   it is applied to host podman/docker containers, and a node on any other
   substrate that declares it is refused rather than started without it.
+- **pushed artifacts:** `deliver("target/app.jar", "app.jar")` — hand a node
+  a file from the orchestrating host, so it need not fetch a private artifact
+  itself with a credential. The node finds it read-only at
+  `/aeo/delivered/app.jar`. A local node gets a digest-checked copy; a node
+  behind a resident agent gets it over the sealed channel. Audited with its
+  sha256; removed on `aeo down`; a node with no route for it refuses to start.
 - **supply chain:** `attest("sha256:…")` — pin a node's expected image digest;
   aeo verifies it before boot and refuses on mismatch.
 - **device claims:** `gpu("shared"|"exclusive")` (+ optional `gpu_device(pin)`) —
@@ -511,6 +517,7 @@ lib/confine_linux/    Linux confinement renderer: limit{}/constrain{} → cgroup
 lib/rctl/  lib/pf/     FreeBSD confinement: rctl resource caps + pf network policy
 lib/attest/           image attestation (verify-before-boot, fail-closed; 3 greppable states)
 lib/audit/            tamper-evident hash-chained audit trail (`aeo audit`)
+lib/deliver/          deliver(): push a file into a node (local verified copy, or sealed chunks to an agent)
 lib/run_report/       per-run, per-node record of what an up/down did (`aeo report`); its hash goes in the audit chain
 lib/secrets/          sealed values (`aeo secrets`): ciphertext-throughout, decrypt-at-boundary
 lib/snapshot/  lib/snapshot_linux/   lifecycle ops: ZFS (jail/bhyve) + podman/qemu-img/lxc
