@@ -657,17 +657,41 @@ only.
       removes it and verifies it gone. NOT STARTED. Unknown: how the sealed
       channel behaves with a 100 MB payload; a relay through two or more
       agents has never been run.
-- [ ] **Delta transfer with the zsync port** (`~/scm/zsync`,
-      aether-lang-dev/zsync-port, Artistic-2.0) as a package dependency of
-      the runner and the agent: the orchestrator sends a control file, the
-      agent answers with the ranges it lacks, the orchestrator sends those.
-      Waiting on zsync: the ask is
-      `zsync/asks/FROM-aeo-engine-as-a-package-dependency.md` (export the
-      modules, declare the C shim, a make-control-file function, a tag, a
-      licence note). A scratch consumer shaped like aeo's builds already
-      round-tripped a fixture through the engine with two one-line changes
-      to a scratch copy, and cross-built static for aarch64-linux-musl
-      (built, not run).
+- [ ] **Delta transfer with the zsync port** (aether-lang-dev/zsync-port,
+      Artistic-2.0) as a package dependency of the runner and the agent: the
+      orchestrator sends a control file, the agent answers with the ranges
+      it lacks, the orchestrator sends those. NOT STARTED in aeo, and aeo
+      declares no dependency yet (it would be dead weight until `deliver()`
+      exists, and a declared package that is not installed stops every
+      `aeo up`).
+      The package is READY: zsync v0.8.0 (2026-12-22) answers the ask
+      (`zsync/asks/REPLY-aeo-engine-as-a-package-dependency.md`; use and
+      limits in its `PACKAGE.md`, licence reading in `LICENSING.md`).
+      Checked from this side the same day, ae 0.986.0, this box: `ae add
+      …/zsync-port@v0.8.0` into a scratch AEO_HOME (pinned
+      sha256-a32a8c4a…022a8c), and a composition built THROUGH THE FRONT
+      DOOR made a control file for a 20 MB file (117 KB), seeded the
+      receiver with a copy differing in one place, was asked for one range,
+      sent 2048 bytes, and the result's sha256 matched. Not run inside an
+      agent, and not on arm64 or musl.
+      What its limits mean for the design:
+      - **one short-lived process per delivery** on the receiving side:
+        nothing frees a transfer's state (about 18 MB per 100 MB received)
+        and two transfers cannot run in one process. The agent should
+        re-exec itself for each delivery, as it does for `confine`;
+      - files under 2 GiB only — an image archive can exceed that, so a
+        larger file needs the whole-file route or splitting;
+      - pieces are sent on block boundaries;
+      - write to a `.part` name and rename (the seed must not be the output
+        file), then check aeo's OWN sha256: zsync's MD4 and SHA-1 are for
+        matching, not integrity;
+      - an empty file cannot go through it;
+      - the control file is about 0.6% of the file's size and travels first;
+      - `ae add` does not install a package's own dependencies, so a clean
+        machine needs `aether-extra-cryptography@v0.1.1` added as well;
+      - NOTICE needs the attribution text from zsync's `LICENSING.md`, and
+        aether-extra-cryptography's (MIT) notice kept, when the dependency
+        is declared.
 - [x] **aeo's builds can take a package dependency** (2026-12-22, ae
       0.986.0, this box). `ae` finds `aether.toml` by walking up from the
       directory it RUNS in, and aeo compiles `lib/` in two scratch dirs, so:
