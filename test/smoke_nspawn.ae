@@ -49,7 +49,7 @@ main() {
     driver_nspawn.down(nm)
 
     // up with a long-lived payload so probe sees the machine active.
-    e1 = driver_nspawn.up(nm, rootfs, "sleep 120")
+    e1 = driver_nspawn.up(nm, rootfs, "sleep 120", "")
     if e1 != "" {
         println("FAIL up: ${e1}")
         return

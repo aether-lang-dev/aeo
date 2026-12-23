@@ -7,7 +7,7 @@
 
 import driver_bsd
 import std.list
-import std.string (string_length)
+import std.string (string_length, string_equals)
 
 main() {
     // --- pure-logic assertions (always) ---
@@ -27,16 +27,19 @@ main() {
         println("FAIL: jail_create_argv too short (${list_size(cav)})")
         return
     }
-    if list_get_raw(cav, 0) != "-c" {
-        println("FAIL: argv[0] want -c got '${list_get_raw(cav, 0)}'")
+    a0, _e0 = list.get_string(cav, 0)
+    if string_equals(a0, "-c") == 0 {
+        println("FAIL: argv[0] want -c got '${a0}'")
         return
     }
-    if list_get_raw(cav, 1) != "name=db" {
-        println("FAIL: argv[1] want name=db got '${list_get_raw(cav, 1)}' (address, not string?)")
+    a1, _e1 = list.get_string(cav, 1)
+    if string_equals(a1, "name=db") == 0 {
+        println("FAIL: argv[1] want name=db got '${a1}' (address, not string?)")
         return
     }
-    if list_get_raw(cav, 2) != "path=/zroot/jails/db" {
-        println("FAIL: argv[2] want path=... got '${list_get_raw(cav, 2)}'")
+    a2, _e2 = list.get_string(cav, 2)
+    if string_equals(a2, "path=/zroot/jails/db") == 0 {
+        println("FAIL: argv[2] want path=... got '${a2}'")
         return
     }
     // an element with a SPACE (exec.start=sleep 600) must survive as ONE token —
@@ -45,8 +48,8 @@ main() {
     n = list_size(cav)
     j = 0
     while j < n {
-        el = list_get_raw(cav, j)
-        if el == "exec.start=sleep 600" {
+        el, _ee = list.get_string(cav, j)
+        if string_equals(el, "exec.start=sleep 600") == 1 {
             seen_exec = 1
         }
         j = j + 1

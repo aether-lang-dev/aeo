@@ -21,7 +21,7 @@ main() {
     driver_bwrap.down(nm)
 
     // up with a long-lived command so probe sees the sandbox alive.
-    e1 = driver_bwrap.up(nm, "", "sleep 120")
+    e1 = driver_bwrap.up(nm, "", "sleep 120", "")
     if e1 != "" {
         println("FAIL up: ${e1}")
         return
