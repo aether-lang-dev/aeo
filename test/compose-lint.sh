@@ -51,7 +51,9 @@ exports ( aeo_orchestration )
 aeo_orchestration() { s = system("s") { x = container("x") { image("busybox") } } }
 AE
 
-run() { AEO_HOME="$ROOT" AEO_REBUILD=1 "$AEO" dry-run "$1" 2>&1; rm -rf "$HOME/.aeo" 2>/dev/null || true; }
+# A private stage, never $HOME/.aeo: that is where a real host keeps its agent
+# audit log, delivered files and seccomp profiles (this used to delete it).
+run() { AEO_HOME="$ROOT" AEO_WORK="$W/stage" AEO_REBUILD=1 "$AEO" dry-run "$1" 2>&1; rm -rf "$W/stage"; }
 
 echo "### clean composition -> NO lint warning, dry-run ok"
 OUT="$(run "$W/clean.ae")"; RC=$?
