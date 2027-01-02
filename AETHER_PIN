@@ -371,4 +371,5 @@
 # Raised to 0.1023.0 (2026-12-24): a tracking-only bump, no new primitive needed.
 # Raised to 0.1053.0 (2026-12-31): a tracking-only bump, no new primitive needed.
 # Raised to 0.1055.0 (2026-12-31): a tracking-only bump, no new primitive needed.
-0.1055.0
+# Raised to 0.1060.0 (2027-01-02): a tracking-only bump, no new primitive needed, no source change.
+0.1060.0
